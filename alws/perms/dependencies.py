@@ -1,3 +1,5 @@
+import logging
+import time
 import typing
 
 from fastapi import Depends, WebSocket
@@ -8,7 +10,7 @@ from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
 from alws import models
-from alws.auth import get_current_user
+from alws.auth import get_active_verified_user, get_current_user
 from alws.auth.dependencies import get_jwt_strategy
 from alws.auth.user_manager import UserManager
 from alws.constants import DEFAULT_PRODUCT
@@ -21,6 +23,7 @@ from alws.perms.enforcement import deny, is_enforced
 __all__ = [
     'has_system_action',
     'is_service_websocket',
+    'require_build_node',
     'require_errata_admin',
     'require_platform_admin',
     'require_service',
@@ -86,6 +89,40 @@ require_platform_admin = require_system_action(actions.ManagePlatforms)
 require_service = require_system_action(actions.ActAsService)
 
 
+# How often to warn that a build node uses the token of a superuser
+SUPERUSER_NODE_WARNING_INTERVAL = 600
+_superuser_node_warnings: typing.Dict[int, float] = {}
+
+
+def _warn_superuser_node(user: models.User):
+    now = time.monotonic()
+    last = _superuser_node_warnings.get(user.id)
+    if last is not None and now - last < SUPERUSER_NODE_WARNING_INTERVAL:
+        return
+    _superuser_node_warnings[user.id] = now
+    logging.warning(
+        'A build node uses the token of superuser %s (id %d). Issue '
+        'a build node token with scripts/build_node_token.py and replace '
+        'it, a superuser token gives the node full access to the API',
+        user.username or user.email,
+        user.id,
+    )
+
+
+async def require_build_node(
+    user: models.User = Depends(get_active_verified_user),
+    db: AsyncSession = Depends(
+        AsyncSessionDependency(key=get_async_db_key())
+    ),
+) -> models.User:
+    if user.is_build_node:
+        return user
+    if user.is_superuser:
+        _warn_superuser_node(user)
+    # Older node credentials use the upstream service permission check.
+    return await require_service(user=user, db=db)
+
+
 async def is_service_websocket(websocket: WebSocket) -> bool:
     """
     Tells if a websocket was opened by a service account.
@@ -95,19 +132,9 @@ async def is_service_websocket(websocket: WebSocket) -> bool:
     must be active and verified, as get_current_user requires, and must be
     allowed to act as a service.
     """
-    allowed, user_id = await _check_service_websocket(websocket)
-    if not allowed and not is_enforced():
-        deny('', check=actions.ActAsService.name, user_id=user_id)
-        return True
-    return allowed
-
-
-async def _check_service_websocket(
-    websocket: WebSocket,
-) -> typing.Tuple[bool, typing.Optional[int]]:
     scheme, _, token = websocket.headers.get('authorization', '').partition(' ')
     if scheme.lower() != 'bearer' or not token.strip():
-        return False, None
+        return _allow_service_websocket(False, None)
     async with get_async_db_session() as db:
         user_manager = UserManager(
             SQLAlchemyUserDatabase(
@@ -117,7 +144,18 @@ async def _check_service_websocket(
             )
         )
         user = await get_jwt_strategy().read_token(token.strip(), user_manager)
+        if user and user.is_build_node:
+            return False
         if not user or not user.is_active or not user.is_verified:
-            return False, user.id if user else None
+            return _allow_service_websocket(False, user.id if user else None)
         allowed = await has_system_action(db, user, actions.ActAsService)
-        return allowed, user.id
+        return _allow_service_websocket(allowed, user.id)
+
+
+def _allow_service_websocket(
+    allowed: bool, user_id: typing.Optional[int]
+) -> bool:
+    if not allowed and not is_enforced():
+        deny('', check=actions.ActAsService.name, user_id=user_id)
+        return True
+    return allowed

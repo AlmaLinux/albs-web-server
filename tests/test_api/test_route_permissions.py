@@ -18,6 +18,7 @@ from fastapi.routing import APIRoute, APIWebSocketRoute
 from alws.app import app
 from alws.auth import get_current_superuser, get_current_user
 from alws.perms.dependencies import (
+    require_build_node,
     require_errata_admin,
     require_platform_admin,
     require_service,
@@ -27,6 +28,7 @@ MUTATING_METHODS = {'POST', 'PUT', 'PATCH', 'DELETE'}
 
 PERMISSION_DEPENDENCIES = {
     get_current_superuser,
+    require_build_node,
     require_errata_admin,
     require_platform_admin,
     require_service,
