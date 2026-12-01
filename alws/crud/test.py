@@ -30,6 +30,7 @@ from alws.utils.package_tests import (
     get_package_tests_config,
     get_source_package_name,
     get_tests_commit,
+    is_component_test_result,
     is_tmt_enabled,
     is_tmt_package,
 )
@@ -823,6 +824,13 @@ async def __get_test_task_status(
         # Even without a config, so that the tmt summary is always there
         tests_config = tests_config or {}
         tests_config['tmt'] = verdict.tmt
+    if task.kind == TestTaskKind.COMPONENT:
+        requested_plans = (task.package_tests or {}).get('tmt', {}).get('plans')
+        if not is_component_test_result(result, requested_plans or ()):
+            logging.warning(
+                'Invalid component test result for task %d', task.id
+            )
+            return TestTaskStatus.FAILED, tests_config
     if verdict.failed:
         return TestTaskStatus.FAILED, tests_config
     return TestTaskStatus.COMPLETED, tests_config

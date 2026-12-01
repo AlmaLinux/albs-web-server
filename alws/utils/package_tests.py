@@ -43,6 +43,7 @@ __all__ = [
     'get_package_tests_config',
     'get_source_package_name',
     'get_tests_commit',
+    'is_component_test_result',
     'is_tmt_enabled',
     'is_tmt_package',
     'selects',
@@ -69,7 +70,6 @@ COMMIT_RE = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
 # else, fail, error or e.g. pending of a test the run never got to, fails.
 TMT_NOT_FAILED_OUTCOMES = ('pass', 'info', 'warn', 'skip')
 TMT_SKIPPED_OUTCOME = 'skip'
-TMT_WARNING_OUTCOME = 'warn'
 # Binary packages of a build that tmt tests don't get installed
 TMT_IGNORED_PACKAGES = ('*-debuginfo', '*-debugsource')
 
@@ -130,11 +130,6 @@ class TmtResult:
     @property
     def skipped(self) -> bool:
         return self.outcome == TMT_SKIPPED_OUTCOME
-
-    @property
-    def troubled(self) -> bool:
-        """Whether the test may be why ALTS failed the tmt stage."""
-        return not self.passed or self.outcome == TMT_WARNING_OUTCOME
 
     @property
     def names(self) -> typing.Tuple[str, ...]:
@@ -347,7 +342,10 @@ def collect_tmt_results(result: dict) -> typing.Dict[str, TmtResult]:
 
     The contract with ALTS (its tmt_tests stage) is::
 
-        "tmt_tests": {"success": <false only if tmt hasn't run all plans>},
+        "tmt_tests": {
+            "success": true,
+            "plans": [{"name": "/plans/tier1/public", "counts": {"pass": 1}}],
+        },
         "tmt": {
             "tmt_test_/Sanity/foo": {
                 "name": "/Sanity/foo",
@@ -370,8 +368,71 @@ def collect_tmt_results(result: dict) -> typing.Dict[str, TmtResult]:
     return {
         key: _parse_tmt_result(key, item)
         for key, item in section.items()
-        if isinstance(item, dict)
+        if key.startswith(TMT_TEST_PREFIX) and isinstance(item, dict)
     }
+
+
+def is_component_test_result(
+    result: dict,
+    requested_plans: typing.Sequence[str],
+) -> bool:
+    """Check the tmt stage report against the plans sent to ALTS.
+
+    A success report must have a completed entry for each requested plan.
+    ALTS can describe a failed plan with an error, or list exclusions in
+    excluded_plans. Neither counts as completion.
+    """
+    package_checks = (
+        'install_package',
+        'uninstall_package',
+        'package_integrity_tests',
+        'tests',
+        'third_party',
+        THIRD_PARTY_WRAPPER,
+    )
+    if not requested_plans or any(check in result for check in package_checks):
+        return False
+    skipped = result.get('skipped_tests')
+    if isinstance(skipped, list) and TMT_TESTS in skipped:
+        # ALTS can skip the whole stage via its own exclusion rules.
+        return TMT_TESTS not in result and TMT_RESULT_SECTION not in result
+
+    stage = result.get(TMT_TESTS)
+    if not isinstance(stage, dict):
+        return False
+    success = stage.get('success')
+    if success is False:
+        # A stage failure can happen before ALTS has any plan reports.
+        # The verdict evaluates it separately from individual results.
+        return True
+    if success is not True:
+        return False
+
+    plans = stage.get('plans')
+    excluded = stage.get('excluded_plans', [])
+    if not isinstance(plans, list) or not isinstance(excluded, list):
+        return False
+    if any(
+        not isinstance(plan, dict) or plan.get('name') in requested_plans
+        for plan in excluded
+    ):
+        return False
+    completed = set()
+    for plan in plans:
+        if not isinstance(plan, dict):
+            return False
+        name = plan.get('name')
+        if (
+            not isinstance(name, str)
+            or name in completed
+            or 'error' in plan
+            or 'excluded' in plan
+            or not isinstance(plan.get('counts'), dict)
+        ):
+            return False
+        completed.add(name)
+    # Empty counts are valid when a plan ran with no selected tests.
+    return completed == set(requested_plans)
 
 
 def collect_checks(result: dict) -> typing.Dict[str, bool]:
@@ -584,15 +645,11 @@ def evaluate_test_result(
     ):
         # Failed third-party tests make it fail, they decide on their own
         failed.remove(THIRD_PARTY_WRAPPER)
-    if TMT_TESTS in failed and any(
-        tmt.troubled for tmt in tmt_results.values()
-    ):
-        # So do tmt tests for the tmt stage: it fails only by itself when
-        # all its tests are fine, e.g. the tests repository didn't clone
-        failed.remove(TMT_TESTS)
-    failed = [name for name in failed if name not in skip_reasons]
-    # Every tmt plan is required, a failure in any of them counts as the
-    # failure of any other test
+    # A skipped stage has no report. A reported stage failure still needs
+    # an explicit expected failure for tmt_tests.
+    failed = [
+        name for name in failed if name == TMT_TESTS or name not in skip_reasons
+    ]
     return ResultVerdict(
         failed=any(name not in reasons for name in failed),
         skipped=skipped,

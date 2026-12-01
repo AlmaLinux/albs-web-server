@@ -728,7 +728,6 @@ class TestEvaluateTmtResult:
             tmt_result(
                 tmt_test('/a'),
                 tmt_test('/b', 'fail', plan=plan),
-                stage_success=False,
             ),
             config_rules(),
         )
@@ -752,9 +751,8 @@ class TestEvaluateTmtResult:
             assert verdict.tmt == {'summary': {'fail': 1}}
 
     async def test_warn_doesnt_fail(self):
-        # D-20, even when ALTS fails the stage for it
         verdict = evaluate_test_result(
-            tmt_result(tmt_test('/a', 'warn'), stage_success=False),
+            tmt_result(tmt_test('/a', 'warn')),
             config_rules(),
         )
         assert not verdict.failed
@@ -805,7 +803,6 @@ class TestEvaluateTmtResult:
             tmt_result(
                 tmt_test('/Sanity/bz2015182-x', 'fail', plan=plan),
                 tmt_test('/Sanity/other'),
-                stage_success=False,
             ),
             config_rules(
                 expected_failures=[{
@@ -853,7 +850,8 @@ class TestEvaluateTmtResult:
         )
         assert not verdict.failed
         assert verdict.expected_failures == [
-            {'test': 'tmt_test_/a', 'reason': 'Broken'}
+            {'test': 'tmt_tests', 'reason': 'Broken'},
+            {'test': 'tmt_test_/a', 'reason': 'Broken'},
         ]
         assert verdict.unexpected_passes == ['tmt_test_/b']
 
@@ -872,7 +870,6 @@ class TestEvaluateTmtResult:
         verdict = evaluate_test_result(
             tmt_result(
                 tmt_test('/Sanity/reboot', 'error'),
-                stage_success=False,
             ),
             config_rules(
                 skip=[{

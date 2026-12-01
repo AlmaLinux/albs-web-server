@@ -6,6 +6,7 @@ here, so only the x86_64 build task gets a component test task.
 """
 
 import typing
+from collections import Counter
 
 import pytest
 from sqlalchemy import select
@@ -144,7 +145,24 @@ def tmt_alts_result(
         result={
             **result,
             'skipped_tests': ['tmt_test_/Sanity/reboot'],
-            'tmt_tests': {'success': True, 'counts': {}},
+            'tmt_tests': {
+                'success': True,
+                'plans': [
+                    {
+                        'name': name,
+                        'counts': dict(
+                            Counter(
+                                outcome
+                                for _, plan, outcome in tests
+                                if plan == name
+                            )
+                        ),
+                    }
+                    for name in (TIER1, OTHERS)
+                ],
+                'counts': dict(Counter(outcome for _, _, outcome in tests)),
+                'excluded_plans': [],
+            },
             'tmt': {
                 f'tmt_test_{name}': {
                     'success': outcome in ('pass', 'info', 'warn'),

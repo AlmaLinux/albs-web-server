@@ -13,6 +13,7 @@ import json
 import re
 import typing
 import uuid
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -32,7 +33,11 @@ from alws.schemas.build_node_schema import BuildDone
 from alws.schemas.test_schema import TestTaskResult
 from alws.utils.pulp_client import PulpClient
 from tests.fixtures.dramatiq import prepare_build_done_payload
-from tests.fixtures.tests import TESTS_COMMIT, PackageTestsConfigs
+from tests.fixtures.tests import (
+    TESTS_COMMIT,
+    PackageTestsConfigs,
+    passed_result,
+)
 from tests.mock_classes import BaseAsyncTestCase
 
 SAMPLES = Path(__file__).parents[1] / 'samples' / 'package_tests'
@@ -41,6 +46,8 @@ TIER1 = '/plans/tier1/public'
 TIER23 = '/plans/tier2-tier3/public'
 E2E_GATING = '/plans/e2e/gating'
 E2E_INFO = '/plans/e2e/info'
+E2E_INTERNAL = '/plans/e2e/internal'
+E2E_PUBLIC_PLANS = [E2E_GATING, E2E_INFO]
 
 
 def sample(name: str) -> typing.Any:
@@ -69,6 +76,9 @@ skip:
 """
 
 
+E2E_PUBLIC_PLANS_CONFIG = E2E_PLANS_CONFIG.replace(f', {E2E_INTERNAL}', '')
+
+
 def sample_text(name: str) -> str:
     return (SAMPLES / name).read_text()
 
@@ -83,11 +93,18 @@ E2E_FAIL_EXPECTED = """expected_failures:
 def only_plans(result: dict, plans: typing.List[str]) -> dict:
     """The result as if ALTS had run only these plans."""
     result = json.loads(json.dumps(result))
-    result['result']['tmt'] = {
+    report = result['result']
+    report['tmt'] = {
         key: test
-        for key, test in result['result']['tmt'].items()
+        for key, test in report['tmt'].items()
         if test['plan'] in plans
     }
+    stage = report['tmt_tests']
+    for key in ('plans', 'excluded_plans'):
+        stage[key] = [plan for plan in stage[key] if plan['name'] in plans]
+    stage['counts'] = dict(
+        Counter(test['result'] for test in report['tmt'].values())
+    )
     return result
 
 
@@ -981,11 +998,17 @@ expected_failures:
         )
 
     @pytest.mark.parametrize(
-        'rules, status',
+        'include_internal, rules, status',
         [
-            pytest.param('', TaskStatus.FAILED, id='failure'),
+            pytest.param(False, '', TaskStatus.FAILED, id='failure'),
             pytest.param(
-                E2E_FAIL_EXPECTED, TaskStatus.COMPLETED, id='failure-expected'
+                False,
+                E2E_FAIL_EXPECTED,
+                TaskStatus.COMPLETED,
+                id='failure-expected',
+            ),
+            pytest.param(
+                True, E2E_FAIL_EXPECTED, TaskStatus.FAILED, id='excluded-plan'
             ),
         ],
     )
@@ -996,20 +1019,24 @@ expected_failures:
         build_done,
         package_tests_configs: PackageTestsConfigs,
         monkeypatch,
+        include_internal: bool,
         rules: str,
         status: TaskStatus,
     ):
-        package_tests_configs['chan'] = E2E_PLANS_CONFIG + rules
+        config = (
+            E2E_PLANS_CONFIG if include_internal else E2E_PUBLIC_PLANS_CONFIG
+        )
+        package_tests_configs['chan'] = config + rules
         tasks = await self.recreate_test_tasks(async_session, regular_build)
         payloads = await self.take_test_tasks()
         payload = payloads[tasks['component:chan:x86_64'].id]
         expected = alts_format('e2e_plans_payload.json')
-        # ALBS sends the internal plan too, ALTS leaves it out
         assert payload['skipped_tests'] == expected['skipped_tests']
-        assert payload['package_tests']['tmt']['plans'] == (
-            expected['package_tests']['tmt']['plans']
-        )
-        result = alts_result('e2e_plans_result.json')
+        plans = expected['package_tests']['tmt']['plans']
+        if not include_internal:
+            plans = E2E_PUBLIC_PLANS
+        assert payload['package_tests']['tmt']['plans'] == plans
+        result = only_plans(alts_result('e2e_plans_result.json'), plans)
         # /e2e/pass ran in both plans, ALTS keys it with the plan
         assert sorted(result['result']['tmt']) == [
             'tmt_test_/e2e/fail',
@@ -1034,6 +1061,136 @@ expected_failures:
             'reason': 'e2e: must not be run',
         }]
 
+    @pytest.mark.parametrize(
+        'outcome, rule, status',
+        [
+            ('warn', None, TaskStatus.FAILED),
+            ('fail', 'tmt_test_/e2e/fail', TaskStatus.FAILED),
+            ('fail', 'tmt_tests', TaskStatus.COMPLETED),
+        ],
+    )
+    async def test_partial_discover_failure(
+        self,
+        async_session: AsyncSession,
+        regular_build: models.Build,
+        build_done,
+        package_tests_configs: PackageTestsConfigs,
+        monkeypatch,
+        outcome: str,
+        rule: typing.Optional[str],
+        status: TaskStatus,
+    ):
+        config = E2E_PUBLIC_PLANS_CONFIG
+        if rule:
+            config += f'expected_failures: [{{tests: [{rule}], reason: Known}}]'
+        package_tests_configs['chan'] = config
+        tasks = await self.recreate_test_tasks(async_session, regular_build)
+        await self.take_test_tasks()
+        result = only_plans(
+            alts_result('e2e_plans_result.json'), E2E_PUBLIC_PLANS
+        )
+        report = result['result']
+        test_key = f'tmt_test_/e2e/{outcome}'
+        test = report['tmt'][test_key]
+        (failed_plan,) = set(E2E_PUBLIC_PLANS) - {test['plan']}
+        report['tmt'] = {test_key: test}
+        report['tmt_tests'].update(
+            success=False,
+            counts={outcome: 1},
+            plans=[
+                {'name': failed_plan, 'error': 'discover failed'},
+                {'name': test['plan'], 'counts': {outcome: 1}},
+            ],
+        )
+        task = await self.post_result(
+            async_session,
+            monkeypatch,
+            tasks['component:chan:x86_64'].id,
+            result,
+        )
+        assert task.status == status
+        tests_config = task.alts_response['tests_config']
+        assert tests_config['tmt'] == {'summary': {outcome: 1}}
+        assert {
+            item['test'] for item in tests_config.get('expected_failures', [])
+        } == ({rule, test_key} if rule else set())
+
+    @pytest.mark.parametrize(
+        'scenario, status',
+        [
+            ('missing-plan', TaskStatus.FAILED),
+            ('error-with-success', TaskStatus.FAILED),
+            ('package-result', TaskStatus.FAILED),
+            ('missing-stage', TaskStatus.FAILED),
+            ('skipped-stage', TaskStatus.COMPLETED),
+            ('skip-with-stage', TaskStatus.FAILED),
+            ('prepare-failure', TaskStatus.FAILED),
+        ],
+    )
+    async def test_component_callback_contract(
+        self,
+        async_session: AsyncSession,
+        regular_build: models.Build,
+        build_done,
+        package_tests_configs: PackageTestsConfigs,
+        monkeypatch,
+        scenario: str,
+        status: TaskStatus,
+    ):
+        package_tests_configs['chan'] = E2E_PUBLIC_PLANS_CONFIG
+        tasks = await self.recreate_test_tasks(async_session, regular_build)
+        await self.take_test_tasks()
+        # The persisted payload still names both plans even if the rules
+        # available at callback time no longer list them.
+        rule = (
+            'tmt_tests'
+            if scenario == 'error-with-success'
+            else 'tmt_test_/e2e/fail'
+        )
+        package_tests_configs['chan'] = (
+            f'expected_failures: [{{tests: [{rule}], reason: Known}}]'
+        )
+        result = only_plans(
+            alts_result('e2e_plans_result.json'), E2E_PUBLIC_PLANS
+        )
+        report = result['result']
+        if scenario == 'missing-plan':
+            report['tmt_tests']['plans'].pop()
+        elif scenario == 'error-with-success':
+            report['tmt_tests']['plans'][1] = {
+                'name': E2E_INFO,
+                'error': 'no results',
+            }
+        elif scenario == 'package-result':
+            result['result'] = passed_result()
+        elif scenario in ('missing-stage', 'skipped-stage'):
+            del report['tmt_tests']
+            del report['tmt']
+            report['skipped_tests'] = (
+                ['tmt_tests'] if scenario == 'skipped-stage' else []
+            )
+        elif scenario == 'skip-with-stage':
+            report['skipped_tests'] = ['tmt_tests']
+        else:
+            warn = report['tmt']['tmt_test_/e2e/warn']
+            warn.update(success=False, result='pending')
+            counts = report['tmt_tests']['counts']
+            counts['pending'] = counts.pop('warn')
+            counts = report['tmt_tests']['plans'][1]['counts']
+            counts['pending'] = counts.pop('warn')
+        task = await self.post_result(
+            async_session,
+            monkeypatch,
+            tasks['component:chan:x86_64'].id,
+            result,
+        )
+        assert task.status == status
+        assert task.alts_response['result'] == result['result']
+        if 'tmt' in result['result']:
+            assert task.alts_response['tests_config']['expected_failures'] == [
+                {'test': 'tmt_test_/e2e/fail', 'reason': 'Known'}
+            ]
+
     async def test_rule_by_test_name_covers_plan_keys(
         self,
         async_session: AsyncSession,
@@ -1043,7 +1200,7 @@ expected_failures:
         monkeypatch,
     ):
         # Rules name the test, not the key ALTS gave it in each plan
-        package_tests_configs['chan'] = E2E_PLANS_CONFIG + (
+        package_tests_configs['chan'] = E2E_PUBLIC_PLANS_CONFIG + (
             'expected_failures:\n'
             "  - tests: ['tmt_test_/e2e/pass', 'tmt_test_/e2e/fail']\n"
             '    reason: Known\n'
@@ -1054,7 +1211,7 @@ expected_failures:
             async_session,
             monkeypatch,
             tasks['component:chan:x86_64'].id,
-            alts_result('e2e_plans_result.json'),
+            only_plans(alts_result('e2e_plans_result.json'), E2E_PUBLIC_PLANS),
         )
         assert task.status == TaskStatus.COMPLETED
         tests_config = task.alts_response['tests_config']
