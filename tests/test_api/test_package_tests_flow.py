@@ -303,13 +303,11 @@ class TestPackageTestsFlow(BaseAsyncTestCase):
         captured = captured_payload('payloads_grep.json', 'component')
         # The same fields as ALTS got in the real run
         assert sorted(component) == sorted(captured)
-        assert sorted(component['package_tests']) == sorted(
-            captured['package_tests']
-        )
         assert component['package_tests'] == {
             'url': 'https://git.almalinux.org/tests/chan.git',
             'commit': TESTS_COMMIT,
             'packages': ['chan-0.0.4-3.el8.x86_64'],
+            'build_repository': f'AlmaLinux-8-x86_64-{regular_build.id}-br',
             'tmt': {
                 # The plans of the real tests/grep
                 'plans': captured['package_tests']['tmt']['plans'],
@@ -906,9 +904,12 @@ expected_failures:
         expected = alts_format('grep_al9_payload.json')
         # Nothing ALTS doesn't know: its model would drop it silently
         assert set(payload) <= set(expected)
-        assert sorted(payload['package_tests']) == sorted(
-            expected['package_tests']
+        assert set(payload['package_tests']) == (
+            expected['package_tests'].keys() | {'build_repository'}
         )
+        assert payload['package_tests']['build_repository'] in {
+            repo['name'] for repo in payload['repositories']
+        }
         assert sorted(payload['package_tests']['tmt']) == sorted(
             expected['package_tests']['tmt']
         )

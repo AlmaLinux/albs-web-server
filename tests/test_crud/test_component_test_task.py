@@ -238,7 +238,12 @@ async def test_component_task_payload(
     assert payload['package_version'] == '0.0.4-3.el8'
     assert payload['dist_arch'] == 'x86_64'
     assert payload['skipped_tests'] == ['tmt_test_/Sanity/reboot']
-    assert payload['package_tests'] == CHAN_PACKAGE_TESTS
+    build_repo = f'AlmaLinux-8-x86_64-{regular_build.id}-br'
+    assert payload['package_tests'] == {
+        **CHAN_PACKAGE_TESTS,
+        'build_repository': build_repo,
+    }
+    assert build_repo in {repo['name'] for repo in payload['repositories']}
     assert 'test_configuration' not in payload
     # Package test tasks don't run tmt
     assert 'package_tests' not in payloads[package.id]

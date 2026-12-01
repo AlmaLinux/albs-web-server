@@ -264,7 +264,20 @@ async def get_available_test_tasks(session: AsyncSession) -> List[dict]:
         if task.skipped_tests:
             payload['skipped_tests'] = task.skipped_tests
         if is_component and task.package_tests:
-            payload['package_tests'] = task.package_tests
+            build_repository = next(
+                (
+                    repo.name
+                    for repo in task.build_task.build.repos
+                    if repo.type == 'rpm'
+                    and not repo.debug
+                    and repo.arch == task.env_arch
+                    and repo.platform_id == platform.id
+                ),
+                None,
+            )
+            payload['package_tests'] = dict(task.package_tests)
+            if build_repository:
+                payload['package_tests']['build_repository'] = build_repository
         response.append(payload)
         updated_tasks.append(task)
     if updated_tasks:
