@@ -4,11 +4,13 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import models
-from alws.constants import BuildTaskStatus
+from alws.config import settings
+from alws.constants import BuildTaskStatus, TestTaskKind
 from alws.constants import TestTaskStatus as TestStatus
 from alws.crud.test import get_available_test_tasks
 from alws.utils.pulp_utils import get_uuid_from_pulp_href
 from tests.constants import ADMIN_USER_ID
+from tests.fixtures.tests import TESTS_COMMIT
 
 pytestmark = pytest.mark.anyio
 
@@ -81,6 +83,7 @@ async def idm_test_tasks(async_session: AsyncSession, monkeypatch):
         for package_name in ('ipa-client', 'ipa-server')
     ])
     await async_session.commit()
+    return build_task
 
 
 async def test_devel_module_only_for_its_packages(
@@ -100,3 +103,37 @@ async def test_devel_module_only_for_its_packages(
         'ipa-client': ('idm', 'client', MODULE_VERSION),
         'ipa-server': ('idm-devel', 'client', MODULE_VERSION),
     }
+
+
+async def test_component_payload_carries_module_stream(
+    async_session: AsyncSession,
+    idm_test_tasks,
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, 'package_tests_tmt_platforms', ['*'])
+    package_tests = {
+        'url': 'https://git.almalinux.org/tests/ipa.git',
+        'commit': TESTS_COMMIT,
+        'packages': [f'ipa-client-{VERSION}-{RELEASE}.x86_64'],
+        'tmt': {'plans': ['/plans/tier1/public']},
+    }
+    task = models.TestTask(
+        build_task=idm_test_tasks,
+        kind=TestTaskKind.COMPONENT,
+        package_name='ipa',
+        package_version=VERSION,
+        package_release=RELEASE,
+        env_arch='x86_64',
+        status=TestStatus.CREATED,
+        revision=1,
+        package_tests=package_tests,
+    )
+    async_session.add(task)
+    await async_session.commit()
+
+    payloads = await get_available_test_tasks(async_session)
+    (component,) = [item for item in payloads if item['bs_task_id'] == task.id]
+    assert component['package_tests'] == package_tests
+    assert component['module_name'] == 'idm'
+    assert component['module_stream'] == 'client'
+    assert component['module_version'] == MODULE_VERSION
