@@ -444,72 +444,6 @@
       repository_sync_policy: additive
       priority: 10
       mock_enabled: false
-    - name: almalinux-8-azure
-      arch: aarch64
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/8/cloud/aarch64/azure/
-      export_path: almalinux/8/cloud/aarch64/azure/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-8-gcp
-      arch: src
-      type: rpm
-      remote_url: http://vault.almalinux.org/8/cloud/Source/gcp/
-      export_path: vault/8/cloud/Source/gcp/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-8-gcp
-      arch: aarch64
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/8/cloud/aarch64/gcp/
-      export_path: almalinux/8/cloud/aarch64/gcp/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-8-gcp
-      arch: x86_64
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/8/cloud/x86_64/gcp/
-      export_path: almalinux/8/cloud/x86_64/gcp/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-8-gcp-debuginfo
-      arch: aarch64
-      type: rpm
-      remote_url: http://vault.almalinux.org/8/cloud/debug/aarch64/gcp/
-      export_path: vault/8/cloud/debug/aarch64/gcp/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-8-gcp-debuginfo
-      arch: x86_64
-      type: rpm
-      remote_url: http://vault.almalinux.org/8/cloud/debug/x86_64/gcp/
-      export_path: vault/8/cloud/debug/x86_64/gcp/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
     - name: almalinux-8-baseos
       arch: src
       type: rpm
@@ -596,17 +530,6 @@
       type: rpm
       remote_url: http://vault.almalinux.org/8/raspberrypi/Source/
       export_path: vault/8/raspberrypi/Source/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-8-azure
-      arch: src
-      type: rpm
-      remote_url: http://vault.almalinux.org/8/cloud/Source/azure/
-      export_path: vault/8/cloud/Source/azure/
       production: true
       debug: false
       remote_sync_policy: on_demand
@@ -1053,17 +976,6 @@
       type: rpm
       remote_url: http://vault.almalinux.org/8/raspberrypi/debug/aarch64/
       export_path: vault/8/raspberrypi/debug/aarch64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-8-azure-debuginfo
-      arch: aarch64
-      type: rpm
-      remote_url: http://vault.almalinux.org/8/cloud/debug/aarch64/azure/
-      export_path: vault/8/cloud/debug/aarch64/azure/
       production: true
       debug: true
       remote_sync_policy: on_demand
@@ -3106,61 +3018,6 @@
       repository_sync_policy: additive
       priority: 10
       mock_enabled: false
-    - name: almalinux-9-gcp
-      arch: src
-      type: rpm
-      remote_url: http://vault.almalinux.org/9/cloud/Source/gcp/
-      export_path: vault/9/cloud/Source/gcp/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-9-gcp
-      arch: aarch64
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/9/cloud/aarch64/gcp/
-      export_path: almalinux/9/cloud/aarch64/gcp/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-9-gcp
-      arch: x86_64
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/9/cloud/x86_64/gcp/
-      export_path: almalinux/9/cloud/x86_64/gcp/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-9-gcp-debuginfo
-      arch: aarch64
-      type: rpm
-      remote_url: http://vault.almalinux.org/9/cloud/debug/aarch64/gcp/
-      export_path: vault/9/cloud/debug/aarch64/gcp/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-9-gcp-debuginfo
-      arch: x86_64
-      type: rpm
-      remote_url: http://vault.almalinux.org/9/cloud/debug/x86_64/gcp/
-      export_path: vault/9/cloud/debug/x86_64/gcp/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
     - arch: i686
       name: almalinux-9-testing
       type: rpm
@@ -3403,61 +3260,6 @@
       repository_sync_policy: additive
       priority: 10
       mock_enabled: false
-    - name: almalinux-9-nvidia
-      arch: src
-      type: rpm
-      remote_url: http://vault.almalinux.org/9/nvidia/Source/
-      export_path: vault/9/nvidia/Source/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-9-nvidia
-      arch: aarch64
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/9/nvidia/aarch64/os/
-      export_path: almalinux/9/nvidia/aarch64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-9-nvidia-debuginfo
-      arch: aarch64
-      type: rpm
-      remote_url: http://vault.almalinux.org/9/nvidia/debug/aarch64/
-      export_path: vault/9/nvidia/debug/aarch64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-9-nvidia
-      arch: x86_64
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/9/nvidia/x86_64/os/
-      export_path: almalinux/9/nvidia/x86_64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-9-nvidia-debuginfo
-      arch: x86_64
-      type: rpm
-      remote_url: http://vault.almalinux.org/9/nvidia/debug/x86_64/
-      export_path: vault/9/nvidia/debug/x86_64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
 
 - name: AlmaLinux-10
   distr_type: rhel
@@ -3476,12 +3278,10 @@
     - aarch64
     - ppc64le
     - s390x
-    - riscv64
   copy_priority_arches:
     - x86_64
     - aarch64
   weak_arch_list:
-    - { name: riscv64, depends_on: aarch64 }
     - { name: s390x, depends_on: aarch64 }
     - { name: ppc64le, depends_on: aarch64 }
     - { name: x86_64_v2, depends_on: x86_64 }
@@ -3553,16 +3353,6 @@
       remote_sync_policy: on_demand
       repository_sync_policy: additive
       priority: 10
-    - arch: riscv64
-      name: almalinux-10-devel
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/10/devel/riscv64/os/
-      export_path: almalinux/10/devel/riscv64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
     - arch: x86_64
       name: almalinux-10-devel
       type: rpm
@@ -3629,17 +3419,6 @@
       type: rpm
       remote_url: http://vault.almalinux.org/10/devel/debug/s390x/
       export_path: vault/10/devel/debug/s390x/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-devel-debuginfo
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/devel/debug/riscv64/
-      export_path: vault/10/devel/debug/riscv64/
       production: true
       debug: true
       remote_sync_policy: on_demand
@@ -3750,16 +3529,6 @@
       remote_sync_policy: on_demand
       repository_sync_policy: additive
       priority: 10
-    - arch: riscv64
-      name: almalinux-10-appstream
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/10/AppStream/riscv64/os/
-      export_path: almalinux/10/AppStream/riscv64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
     - arch: src
       name: almalinux-10-appstream
       type: rpm
@@ -3836,17 +3605,6 @@
       repository_sync_policy: additive
       priority: 10
       mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-appstream-debuginfo
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/AppStream/debug/riscv64/
-      export_path: vault/10/AppStream/debug/riscv64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
     - arch: x86_64_v2
       name: almalinux-10-baseos
       type: rpm
@@ -3902,16 +3660,6 @@
       type: rpm
       remote_url: http://repo.almalinux.org/almalinux/10/BaseOS/s390x/os/
       export_path: almalinux/10/BaseOS/s390x/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: riscv64
-      name: almalinux-10-baseos
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/10/BaseOS/riscv64/os/
-      export_path: almalinux/10/BaseOS/riscv64/os/
       production: true
       debug: false
       remote_sync_policy: on_demand
@@ -3993,17 +3741,6 @@
       repository_sync_policy: additive
       priority: 10
       mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-baseos-debuginfo
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/BaseOS/debug/riscv64/
-      export_path: vault/10/BaseOS/debug/riscv64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
     - arch: i686
       name: almalinux-10-highavailability
       type: rpm
@@ -4059,16 +3796,6 @@
       type: rpm
       remote_url: http://repo.almalinux.org/almalinux/10/HighAvailability/s390x/os/
       export_path: almalinux/10/HighAvailability/s390x/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: riscv64
-      name: almalinux-10-highavailability
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/10/HighAvailability/riscv64/os/
-      export_path: almalinux/10/HighAvailability/riscv64/os/
       production: true
       debug: false
       remote_sync_policy: on_demand
@@ -4150,17 +3877,6 @@
       repository_sync_policy: additive
       priority: 10
       mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-highavailability-debuginfo
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/HighAvailability/debug/riscv64/
-      export_path: vault/10/HighAvailability/debug/riscv64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
     - arch: i686
       name: almalinux-10-extras
       type: rpm
@@ -4216,16 +3932,6 @@
       type: rpm
       remote_url: http://repo.almalinux.org/almalinux/10/extras/s390x/os/
       export_path: almalinux/10/extras/s390x/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: riscv64
-      name: almalinux-10-extras
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/10/extras/riscv64/os/
-      export_path: almalinux/10/extras/riscv64/os/
       production: true
       debug: false
       remote_sync_policy: on_demand
@@ -4307,17 +4013,6 @@
       repository_sync_policy: additive
       priority: 10
       mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-extras-debuginfo
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/extras/debug/riscv64/
-      export_path: vault/10/extras/debug/riscv64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
     - arch: i686
       name: almalinux-10-crb
       type: rpm
@@ -4373,16 +4068,6 @@
       type: rpm
       remote_url: http://repo.almalinux.org/almalinux/10/CRB/s390x/os/
       export_path: almalinux/10/CRB/s390x/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: riscv64
-      name: almalinux-10-crb
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/10/CRB/riscv64/os/
-      export_path: almalinux/10/CRB/riscv64/os/
       production: true
       debug: false
       remote_sync_policy: on_demand
@@ -4458,17 +4143,6 @@
       type: rpm
       remote_url: http://vault.almalinux.org/10/CRB/debug/s390x/
       export_path: vault/10/CRB/debug/s390x/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-crb-debuginfo
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/CRB/debug/riscv64/
-      export_path: vault/10/CRB/debug/riscv64/
       production: true
       debug: true
       remote_sync_policy: on_demand
@@ -4639,16 +4313,6 @@
       remote_sync_policy: on_demand
       repository_sync_policy: additive
       priority: 10
-    - arch: riscv64
-      name: almalinux-10-sap
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/10/SAP/riscv64/os/
-      export_path: almalinux/10/SAP/riscv64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
     - arch: src
       name: almalinux-10-sap
       type: rpm
@@ -4725,17 +4389,6 @@
       repository_sync_policy: additive
       priority: 10
       mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-sap-debuginfo
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/SAP/debug/riscv64/
-      export_path: vault/10/SAP/debug/riscv64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
     - arch: i686
       name: almalinux-10-saphana
       type: rpm
@@ -4791,16 +4444,6 @@
       type: rpm
       remote_url: http://repo.almalinux.org/almalinux/10/SAPHANA/s390x/os/
       export_path: almalinux/10/SAPHANA/s390x/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: riscv64
-      name: almalinux-10-saphana
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/10/SAPHANA/riscv64/os/
-      export_path: almalinux/10/SAPHANA/riscv64/os/
       production: true
       debug: false
       remote_sync_policy: on_demand
@@ -4882,17 +4525,6 @@
       repository_sync_policy: additive
       priority: 10
       mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-saphana-debuginfo
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/SAPHANA/debug/riscv64/
-      export_path: vault/10/SAPHANA/debug/riscv64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
     - arch: aarch64
       name: almalinux-10-plus
       type: rpm
@@ -4928,16 +4560,6 @@
       type: rpm
       remote_url: http://repo.almalinux.org/almalinux/10/plus/s390x/os/
       export_path: almalinux/10/plus/s390x/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: riscv64
-      name: almalinux-10-plus
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/plus/riscv64/os/
-      export_path: vault/10/plus/riscv64/os/
       production: true
       debug: false
       remote_sync_policy: on_demand
@@ -5011,17 +4633,6 @@
       type: rpm
       remote_url: http://vault.almalinux.org/10/plus/debug/s390x/
       export_path: vault/10/plus/debug/s390x/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-plus-debuginfo
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/plus/debug/riscv64/
-      export_path: vault/10/plus/debug/riscv64/
       production: true
       debug: true
       remote_sync_policy: on_demand
@@ -5225,28 +4836,6 @@
       repository_sync_policy: additive
       priority: 10
       mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-testing
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/testing/riscv64/os/
-      export_path: vault/10/testing/riscv64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-testing-debuginfo
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/testing/debug/riscv64/
-      export_path: vault/10/testing/debug/riscv64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
     - arch: i686
       name: almalinux-10-synergy
       type: rpm
@@ -5306,17 +4895,6 @@
       type: rpm
       remote_url: http://repo.almalinux.org/almalinux/10/synergy/s390x/os/
       export_path: almalinux/10/synergy/s390x/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-synergy
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/10/synergy/riscv64/os/
-      export_path: almalinux/10/synergy/riscv64/os/
       production: true
       debug: false
       remote_sync_policy: on_demand
@@ -5400,17 +4978,6 @@
       repository_sync_policy: additive
       priority: 10
       mock_enabled: false
-    - arch: riscv64
-      name: almalinux-10-synergy-debuginfo
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/synergy/debug/riscv64/
-      export_path: vault/10/synergy/debug/riscv64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
     - name: almalinux-10-raspberrypi
       arch: aarch64
       type: rpm
@@ -5438,83 +5005,6 @@
       type: rpm
       remote_url: http://vault.almalinux.org/10/raspberrypi/debug/aarch64/
       export_path: vault/10/raspberrypi/debug/aarch64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-10-nvidia
-      arch: src
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/nvidia/Source/
-      export_path: vault/10/nvidia/Source/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-10-nvidia
-      arch: aarch64
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/10/nvidia/aarch64/os/
-      export_path: almalinux/10/nvidia/aarch64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-10-nvidia-debuginfo
-      arch: aarch64
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/nvidia/debug/aarch64/
-      export_path: vault/10/nvidia/debug/aarch64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-10-nvidia
-      arch: x86_64
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/10/nvidia/x86_64/os/
-      export_path: almalinux/10/nvidia/x86_64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-10-nvidia-debuginfo
-      arch: x86_64
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/nvidia/debug/x86_64/
-      export_path: vault/10/nvidia/debug/x86_64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-10-nvidia
-      arch: x86_64_v2
-      type: rpm
-      remote_url: http://repo.almalinux.org/almalinux/10/nvidia/x86_64_v2/os/
-      export_path: almalinux/10/nvidia/x86_64_v2/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-10-nvidia-debuginfo
-      arch: x86_64_v2
-      type: rpm
-      remote_url: http://vault.almalinux.org/10/nvidia/debug/x86_64_v2/
-      export_path: vault/10/nvidia/debug/x86_64_v2/
       production: true
       debug: true
       remote_sync_policy: on_demand
@@ -6216,142 +5706,6 @@
       type: rpm
       remote_url: http://kitten.vault.almalinux.org/10-kitten/HighAvailability/debug/riscv64/
       export_path: vault/10-kitten/HighAvailability/debug/riscv64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - arch: x86_64_v2
-      name: almalinux-kitten-10-resilientstorage
-      type: rpm
-      remote_url: http://kitten.repo.almalinux.org/10-kitten/ResilientStorage/x86_64_v2/os/
-      export_path: almalinux-kitten/10-kitten/ResilientStorage/x86_64_v2/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: x86_64
-      name: almalinux-kitten-10-resilientstorage
-      type: rpm
-      remote_url: http://kitten.repo.almalinux.org/10-kitten/ResilientStorage/x86_64/os/
-      export_path: almalinux-kitten/10-kitten/ResilientStorage/x86_64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: ppc64le
-      name: almalinux-kitten-10-resilientstorage
-      type: rpm
-      remote_url: http://kitten.repo.almalinux.org/10-kitten/ResilientStorage/ppc64le/os/
-      export_path: almalinux-kitten/10-kitten/ResilientStorage/ppc64le/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: aarch64
-      name: almalinux-kitten-10-resilientstorage
-      type: rpm
-      remote_url: http://kitten.repo.almalinux.org/10-kitten/ResilientStorage/aarch64/os/
-      export_path: almalinux-kitten/10-kitten/ResilientStorage/aarch64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: s390x
-      name: almalinux-kitten-10-resilientstorage
-      type: rpm
-      remote_url: http://kitten.repo.almalinux.org/10-kitten/ResilientStorage/s390x/os/
-      export_path: almalinux-kitten/10-kitten/ResilientStorage/s390x/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: riscv64
-      name: almalinux-kitten-10-resilientstorage
-      type: rpm
-      remote_url: http://kitten.repo.almalinux.org/10-kitten/ResilientStorage/riscv64/os/
-      export_path: almalinux-kitten/10-kitten/ResilientStorage/riscv64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: src
-      name: almalinux-kitten-10-resilientstorage
-      type: rpm
-      remote_url: http://kitten.vault.almalinux.org/10-kitten/ResilientStorage/Source/
-      export_path: vault/10-kitten/ResilientStorage/Source/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-    - arch: x86_64_v2
-      name: almalinux-kitten-10-resilientstorage-debuginfo
-      type: rpm
-      remote_url: http://kitten.vault.almalinux.org/10-kitten/ResilientStorage/debug/x86_64_v2/
-      export_path: vault/10-kitten/ResilientStorage/debug/x86_64_v2/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - arch: x86_64
-      name: almalinux-kitten-10-resilientstorage-debuginfo
-      type: rpm
-      remote_url: http://kitten.vault.almalinux.org/10-kitten/ResilientStorage/debug/x86_64/
-      export_path: vault/10-kitten/ResilientStorage/debug/x86_64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - arch: ppc64le
-      name: almalinux-kitten-10-resilientstorage-debuginfo
-      type: rpm
-      remote_url: http://kitten.vault.almalinux.org/10-kitten/ResilientStorage/debug/ppc64le/
-      export_path: vault/10-kitten/ResilientStorage/debug/ppc64le/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - arch: aarch64
-      name: almalinux-kitten-10-resilientstorage-debuginfo
-      type: rpm
-      remote_url: http://kitten.vault.almalinux.org/10-kitten/ResilientStorage/debug/aarch64/
-      export_path: vault/10-kitten/ResilientStorage/debug/aarch64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - arch: s390x
-      name: almalinux-kitten-10-resilientstorage-debuginfo
-      type: rpm
-      remote_url: http://kitten.vault.almalinux.org/10-kitten/ResilientStorage/debug/s390x/
-      export_path: vault/10-kitten/ResilientStorage/debug/s390x/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - arch: riscv64
-      name: almalinux-kitten-10-resilientstorage-debuginfo
-      type: rpm
-      remote_url: http://kitten.vault.almalinux.org/10-kitten/ResilientStorage/debug/riscv64/
-      export_path: vault/10-kitten/ResilientStorage/debug/riscv64/
       production: true
       debug: true
       remote_sync_policy: on_demand
@@ -7117,83 +6471,6 @@
       type: rpm
       remote_url: http://kitten.vault.almalinux.org/10-kitten/raspberrypi/debug/aarch64/
       export_path: vault/10-kitten/raspberrypi/debug/aarch64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-kitten-10-nvidia
-      arch: src
-      type: rpm
-      remote_url: http://kitten.vault.almalinux.org/10-kitten/nvidia/Source/
-      export_path: vault/10-kitten/nvidia/Source/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-kitten-10-nvidia
-      arch: aarch64
-      type: rpm
-      remote_url: http://kitten.repo.almalinux.org/10-kitten/nvidia/aarch64/os/
-      export_path: almalinux-kitten/10-kitten/nvidia/aarch64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-kitten-10-nvidia-debuginfo
-      arch: aarch64
-      type: rpm
-      remote_url: http://kitten.vault.almalinux.org/10-kitten/nvidia/debug/aarch64/
-      export_path: vault/10-kitten/nvidia/debug/aarch64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-kitten-10-nvidia
-      arch: x86_64
-      type: rpm
-      remote_url: http://kitten.repo.almalinux.org/10-kitten/nvidia/x86_64/os/
-      export_path: almalinux-kitten/10-kitten/nvidia/x86_64/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-kitten-10-nvidia-debuginfo
-      arch: x86_64
-      type: rpm
-      remote_url: http://kitten.vault.almalinux.org/10-kitten/nvidia/debug/x86_64/
-      export_path: vault/10-kitten/nvidia/debug/x86_64/
-      production: true
-      debug: true
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-kitten-10-nvidia
-      arch: x86_64_v2
-      type: rpm
-      remote_url: http://kitten.repo.almalinux.org/10-kitten/nvidia/x86_64_v2/os/
-      export_path: almalinux-kitten/10-kitten/nvidia/x86_64_v2/os/
-      production: true
-      debug: false
-      remote_sync_policy: on_demand
-      repository_sync_policy: additive
-      priority: 10
-      mock_enabled: false
-    - name: almalinux-kitten-10-nvidia-debuginfo
-      arch: x86_64_v2
-      type: rpm
-      remote_url: http://kitten.vault.almalinux.org/10-kitten/nvidia/debug/x86_64_v2/
-      export_path: vault/10-kitten/nvidia/debug/x86_64_v2/
       production: true
       debug: true
       remote_sync_policy: on_demand
