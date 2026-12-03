@@ -54,7 +54,11 @@ from alws.utils.measurements import (
     record_stage,
 )
 from alws.utils.modularity import IndexWrapper, ModuleWrapper
-from alws.utils.parsing import clean_release, get_clean_distr_name
+from alws.utils.parsing import (
+    clean_release,
+    get_clean_distr_name,
+    get_source_srpm_name,
+)
 from alws.utils.pulp_client import PulpClient
 from alws.utils.pulp_utils import (
     get_rpm_packages_by_ids,
@@ -2125,6 +2129,14 @@ class AlmaLinuxReleasePlanner(BaseReleasePlanner):
                             arch=rpm["arch"],
                         )
                     )
+                    # the UI groups errata packages by their source package,
+                    # get_matching_albs_packages() fills it for the packages
+                    # matched on errata creation; the plan keeps the source
+                    # RPM of every build package
+                    if errata_pkg.source_srpm is None:
+                        errata_pkg.source_srpm = get_source_srpm_name(
+                            rpm.get("source")
+                        )
         await self.db.flush()
 
     @class_measure_work_time_async("check_released_errata_packages")

@@ -1,4 +1,5 @@
 import uuid
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import or_, select
@@ -13,6 +14,7 @@ from alws.constants import (
 )
 from alws.crud.release import RELEASES_PER_PAGE, commit_release, revert_release
 from alws.release_planner import AlmaLinuxReleasePlanner
+from alws.utils.parsing import parse_rpm_nevra
 from tests.constants import ADMIN_USER_ID
 from tests.mock_classes import BaseAsyncTestCase
 
@@ -106,6 +108,84 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
             assert record.id not in [
                 errata["id"] for errata in release_errata
             ], release_errata
+        finally:
+            await async_session.rollback()
+
+    async def test_match_released_errata_packages_broken_plan_source(
+        self,
+        async_session: AsyncSession,
+        base_platform: models.Platform,
+        build_done,
+        create_release_errata: models.NewErrataRecord,
+    ):
+        # a plan package source that isn't a name of an RPM file doesn't
+        # break the release commit, the package is matched without a source
+        # package name
+        artifacts = (
+            (
+                await async_session.execute(
+                    select(models.BuildTaskArtifact)
+                    .join(
+                        models.BinaryRpm,
+                        models.BinaryRpm.artifact_id
+                        == models.BuildTaskArtifact.id,
+                    )
+                    .where(models.BuildTaskArtifact.name.startswith("chan-"))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        record = (
+            (
+                await async_session.execute(
+                    select(models.NewErrataRecord)
+                    .where(
+                        models.NewErrataRecord.id == create_release_errata.id,
+                        models.NewErrataRecord.platform_id == base_platform.id,
+                    )
+                    .options(
+                        selectinload(
+                            models.NewErrataRecord.packages
+                        ).selectinload(models.NewErrataPackage.albs_packages)
+                    )
+                )
+            )
+            .scalars()
+            .first()
+        )
+        packages = {}
+        # the module may have several chan builds, one is enough
+        for artifact in artifacts:
+            nevra = parse_rpm_nevra(artifact.name)
+            packages[nevra.arch] = {
+                "package": {
+                    "name": nevra.name,
+                    "epoch": nevra.epoch,
+                    "version": nevra.version,
+                    "release": nevra.release,
+                    "arch": nevra.arch,
+                    "artifact_href": artifact.href,
+                    "source": "chan",
+                },
+            }
+        release = SimpleNamespace(plan={"packages": list(packages.values())})
+        planner = AlmaLinuxReleasePlanner(async_session)
+        try:
+            for errata_pkg in record.packages:
+                errata_pkg.source_srpm = None
+                for albs_pkg in errata_pkg.albs_packages:
+                    await async_session.delete(albs_pkg)
+            await async_session.flush()
+            for errata_pkg in record.packages:
+                await async_session.refresh(errata_pkg, ["albs_packages"])
+            await planner.match_released_errata_packages(release, [record])
+            for errata_pkg in record.packages:
+                message = f"{errata_pkg.name}.{errata_pkg.arch} is not matched"
+                assert [
+                    albs_pkg.status for albs_pkg in errata_pkg.albs_packages
+                ] == [ErrataPackageStatus.released], message
+                assert errata_pkg.source_srpm is None, errata_pkg.arch
         finally:
             await async_session.rollback()
 
@@ -207,6 +287,10 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
             statuses = [albs_pkg.status for albs_pkg in errata_pkg.albs_packages]
             message = f"{errata_pkg.name}.{errata_pkg.arch} is not matched"
             assert statuses == [ErrataPackageStatus.released], message
+            # packages matched on commit get the source package name too,
+            # the errata UI groups packages by it
+            message = f"{errata_pkg.name}.{errata_pkg.arch} has no source"
+            assert errata_pkg.source_srpm == "chan", message
 
         # errata is released in background after the release commit,
         # the release has to show its actual status

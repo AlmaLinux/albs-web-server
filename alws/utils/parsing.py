@@ -9,6 +9,7 @@ from alws.constants import TestCaseStatus
 __all__ = [
     'clean_release',
     'get_clean_distr_name',
+    'get_source_srpm_name',
     'parse_evr',
     'parse_git_ref',
     'parse_rpm_nevra',
@@ -83,6 +84,22 @@ def parse_rpm_nevra(rpm_name: str):
     clean_rpm_name = re.sub('.rpm$', '', rpm_name)
     hawkey_nevra = hawkey.split_nevra(clean_rpm_name)
     return hawkey_nevra
+
+
+def get_source_srpm_name(
+    source_rpm: typing.Optional[str],
+) -> typing.Optional[str]:
+    # errata packages keep the name of their source package, e.g. "bind"
+    # for bind-9.18.33-15.el10_2.10.src.rpm, as
+    # alws.crud.errata.get_matching_albs_packages() gets it from the
+    # rpm_sourcerpm field of the package in Pulp
+    if not source_rpm:
+        return None
+    try:
+        return parse_rpm_nevra(source_rpm).name or None
+    except hawkey.ValueException:
+        # not a name of an RPM file, so the source package is unknown
+        return None
 
 
 def parse_tap_output(text: bytes) -> list:
