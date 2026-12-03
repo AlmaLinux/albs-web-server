@@ -1,4 +1,10 @@
-from alws.utils.parsing import parse_tap_output, tap_set_status
+import pytest
+
+from alws.utils.parsing import (
+    get_source_srpm_name,
+    parse_tap_output,
+    tap_set_status,
+)
 
 
 class TapParseTest:
@@ -100,3 +106,29 @@ class TapParseTest:
         assert isinstance(res_fail, list)
         assert res_fail == self.fail_tap["tap_results"]
         assert tap_set_status(res_fail) is False
+
+
+@pytest.mark.parametrize(
+    "source_rpm, expected",
+    [
+        pytest.param("bind-9.18.33-15.el10_2.10.src.rpm", "bind", id="rpm"),
+        pytest.param(
+            "kernel-4.18.0-553.193.1.el8_10.src.rpm",
+            "kernel",
+            id="kernel",
+        ),
+        pytest.param(
+            "python-lit-13.0.1-1.module+el8.6.0+14118+d530a951.src.rpm",
+            "python-lit",
+            id="module",
+        ),
+        pytest.param(None, None, id="missing"),
+        pytest.param("", None, id="empty"),
+        # not RPM names, the source package is unknown then
+        pytest.param("kernel", None, id="name_only"),
+        pytest.param("kernel.src.rpm", None, id="no_version"),
+        pytest.param(" ", None, id="blank"),
+    ],
+)
+def test_get_source_srpm_name(source_rpm, expected):
+    assert get_source_srpm_name(source_rpm) == expected
