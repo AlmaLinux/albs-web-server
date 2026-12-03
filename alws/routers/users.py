@@ -9,7 +9,11 @@ from fastapi import (
 from fastapi_sqla import AsyncSessionDependency
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from alws.auth import get_current_superuser, get_current_user
+from alws.auth import (
+    get_current_superuser,
+    get_current_user,
+    get_optional_user,
+)
 from alws.crud import user as user_crud
 from alws.dependencies import get_async_db_key
 from alws.errors import PermissionDenied, UserError
@@ -24,12 +28,25 @@ router = APIRouter(
 
 @router.get(
     '/all_users',
-    response_model=typing.List[user_schema.User],
+    response_model=typing.List[user_schema.UserListItem],
+    response_model_exclude_none=True,
 )
 async def get_all_users(
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    current_user: typing.Optional[User] = Depends(get_optional_user),
 ):
-    return await user_crud.get_all_users(db)
+    # The list is public (read-only access, #218), so only superusers
+    # get contact and account details; everyone else sees usernames.
+    users = await user_crud.get_all_users(db)
+    if current_user is not None and current_user.is_superuser:
+        return [user_schema.UserListItem.model_validate(user) for user in users]
+    result = []
+    for user in users:
+        item = user_schema.UserListItem(id=user.id, username=user.username)
+        if current_user is not None and user.id == current_user.id:
+            item.is_superuser = user.is_superuser
+        result.append(item)
+    return result
 
 
 @router.put('/{user_id}', response_model=user_schema.UserOpResult)

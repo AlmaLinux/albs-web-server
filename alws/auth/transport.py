@@ -17,7 +17,12 @@ from fastapi_users.schemas import model_dump
 
 from alws.config import settings
 
-__all__ = ['get_cookie_transport', 'get_jwt_transport', 'get_bearer_transport']
+__all__ = [
+    'get_bearer_transport',
+    'get_cookie_transport',
+    'get_jwt_transport',
+    'get_optional_jwt_transport',
+]
 
 
 class JWTBearer(HTTPBearer):
@@ -27,12 +32,15 @@ class JWTBearer(HTTPBearer):
         # with the token and schema name. We catch that response and get
         # only token from it for further work.
         creds = await super().__call__(request)
+        if creds is None:
+            # Only reachable with auto_error=False: no Authorization header.
+            return None
         return creds.credentials
 
 
 class JWTransport(Transport):
-    def __init__(self):
-        self.scheme = JWTBearer()
+    def __init__(self, auto_error: bool = True):
+        self.scheme = JWTBearer(auto_error=auto_error)
 
     def get_login_response(self, token: str) -> Any:
         response = BearerResponse(access_token=token, token_type='bearer')
@@ -97,6 +105,12 @@ def get_cookie_transport(
 
 def get_jwt_transport() -> JWTransport:
     return JWTransport()
+
+
+def get_optional_jwt_transport() -> JWTransport:
+    # A missing header must not end the request with 403 before
+    # fastapi-users gets to treat the caller as anonymous.
+    return JWTransport(auto_error=False)
 
 
 def get_bearer_transport() -> BearerTransport:

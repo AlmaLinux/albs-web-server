@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from alws.schemas.platform_schema import Platform
 from alws.schemas.repository_schema import Repository
 from alws.schemas.team_schema import Team
-from alws.schemas.user_schema import User
+from alws.schemas.user_schema import PublicUser
 
 __all__ = ['ProductCreate', 'Product', 'ProductOpResult']
 
@@ -34,7 +34,7 @@ class Product(BaseModel):
     builds: typing.List[ProductBuild] = []
     repositories: typing.List[Repository] = []
     platforms: typing.List[Platform] = []
-    owner: User
+    owner: PublicUser
     team: Team
     is_community: bool
 
