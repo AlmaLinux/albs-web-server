@@ -1,6 +1,6 @@
 import datetime
 import logging
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import dramatiq
 from fastapi_sqla import open_async_session, open_session
@@ -20,6 +20,7 @@ from alws.constants import (
 )
 from alws.crud import build_node as build_node_crud
 from alws.crud import test
+from alws.crud.repository import remove_repos_from_pulp
 from alws.dependencies import get_async_db_key
 from alws.dramatiq import event_loop
 from alws.errors import (
@@ -41,9 +42,13 @@ from alws.utils.github_integration_helper import (
 from alws.utils.sentry import sentry_init
 
 
-__all__ = ['start_build', 'build_done']
+__all__ = ['start_build', 'build_done', 'remove_build_pulp_repos']
 
 logger = logging.getLogger(__name__)
+
+# Sending the deletions of a build to Pulp takes seconds, don't let
+# a stuck Pulp hold the default queue for long
+PULP_REMOVAL_TIME_LIMIT = 10 * 60 * 1000  # 10 minutes in milliseconds
 
 sentry_init()
 
@@ -336,3 +341,29 @@ def sources_build_done(request: Dict[str, Any]):
     parsed_build = build_node_schema.BuildDone(**request)
     event_loop.run_until_complete(setup_all())
     event_loop.run_until_complete(_build_done(parsed_build))
+
+
+async def _remove_build_pulp_repos(repos: List[Dict[str, str]]):
+    failed = await remove_repos_from_pulp(repos)
+    if failed:
+        logger.error(
+            'Failed to ask Pulp to remove %d of %d repositories of a '
+            'deleted build, they are left there as orphans',
+            failed,
+            len(repos),
+        )
+
+
+@dramatiq.actor(
+    max_retries=0,
+    priority=10,
+    time_limit=PULP_REMOVAL_TIME_LIMIT,
+)
+def remove_build_pulp_repos(repos: List[Dict[str, str]]):
+    """
+    Ask Pulp to remove the repositories of a build already deleted from
+    the database, see alws.crud.build.remove_build_job(). It shares
+    the default queue with build_done, so it only sends the deletions
+    and doesn't wait for the Pulp tasks.
+    """
+    event_loop.run_until_complete(_remove_build_pulp_repos(repos))

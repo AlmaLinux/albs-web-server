@@ -12,8 +12,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.sql.expression import func
 
 from alws import models
-from alws.crud.repository import remove_repos_from_pulp
-from alws.dramatiq import start_build
+from alws.dramatiq import remove_build_pulp_repos, start_build
 from alws.errors import BuildError, DataNotFoundError, PermissionDenied
 from alws.perms import actions
 from alws.perms.authorization import can_perform
@@ -378,101 +377,125 @@ async def get_module_preview(
     )
 
 
-def get_task_data_from_build(build: models.Build):
-    repos = []
-    repo_ids = []
-    build_task_ids = []
-    build_task_artifact_ids = []
-    build_task_ref_ids = []
-    test_task_ids = []
-    test_task_artifact_ids = []
-    for bt in build.tasks:
-        build_task_ids.append(bt.id)
-        build_task_ref_ids.append(bt.ref_id)
-        for build_artifact in bt.artifacts:
-            build_task_artifact_ids.append(build_artifact.id)
-        for tt in bt.test_tasks:
-            test_task_ids.append(tt.id)
-            repo_ids.append(tt.repository_id)
-            for test_artifact in tt.artifacts:
-                test_task_artifact_ids.append(test_artifact.id)
-    for br in build.repos:
-        repos.append(br.pulp_href)
-        repo_ids.append(br.id)
-    return (
-        repos,
-        repo_ids,
-        build_task_ids,
-        build_task_artifact_ids,
-        build_task_ref_ids,
-        test_task_ids,
-        test_task_artifact_ids,
-    )
+async def remove_build_data(
+    db: AsyncSession,
+    build_id: int,
+) -> typing.List[typing.Dict[str, str]]:
+    """
+    Delete the build and every row that depends on it with set-based
+    statements, without loading the build into the session.
 
-
-async def remove_build_data(db: AsyncSession, build: models.Build):
-    (
-        repos,
-        repo_ids,
-        build_task_ids,
-        build_task_artifact_ids,
-        build_task_ref_ids,
-        test_task_ids,
-        test_task_artifact_ids,
-    ) = get_task_data_from_build(build)
-    build_id = build.id
-    await db.execute(
-        delete(models.BuildRepo).where(models.BuildRepo.c.build_id == build_id)
+    Returns the Pulp repositories of the build ({'name', 'pulp_href'}),
+    which the caller removes from Pulp once the deletion is committed.
+    """
+    task_ids = select(models.BuildTask.id).where(
+        models.BuildTask.build_id == build_id
     )
-    await db.execute(
-        delete(models.BuildPlatformFlavour).where(
-            models.BuildPlatformFlavour.c.build_id == build_id
-        )
+    test_task_ids = select(models.TestTask.id).where(
+        models.TestTask.build_task_id.in_(task_ids)
     )
-    await db.execute(
-        delete(models.SignTask).where(models.SignTask.build_id == build_id)
-    )
-    await db.execute(
-        delete(models.BinaryRpm).where(models.BinaryRpm.build_id == build_id)
-    )
-    await db.execute(
-        delete(models.SourceRpm).where(models.SourceRpm.build_id == build_id)
-    )
-    await db.execute(
-        delete(models.PerformanceStats).where(
-            models.PerformanceStats.build_task_id.in_(build_task_ids)
-        )
-    )
-    await db.execute(
-        delete(models.PerformanceStats).where(
-            models.PerformanceStats.test_task_id.in_(test_task_ids)
-        )
-    )
-    await db.execute(
-        delete(models.TestTaskArtifact).where(
-            models.TestTaskArtifact.id.in_(test_task_artifact_ids)
-        )
-    )
-    await db.execute(
-        delete(models.TestTask).where(models.TestTask.id.in_(test_task_ids))
-    )
-    await db.execute(
-        delete(models.BuildTaskArtifact).where(
-            models.BuildTaskArtifact.id.in_(build_task_artifact_ids)
-        )
-    )
-    await db.execute(
-        delete(models.BuildTaskDependency).where(
-            models.BuildTaskDependency.c.build_task_dependency.in_(
-                build_task_ids
+    pulp_repos = [
+        {'name': name, 'pulp_href': pulp_href}
+        for name, pulp_href in (
+            await db.execute(
+                select(models.Repository.name, models.Repository.pulp_href)
+                .join(
+                    models.BuildRepo,
+                    models.BuildRepo.c.repository_id == models.Repository.id,
+                )
+                .where(models.BuildRepo.c.build_id == build_id)
+            )
+        ).all()
+        if pulp_href
+    ]
+    # The test tasks use the test log repository of the build, the union
+    # keeps any other repository they point to from blocking the deletion
+    repo_ids = (
+        (
+            await db.execute(
+                sqlalchemy.union(
+                    select(models.BuildRepo.c.repository_id).where(
+                        models.BuildRepo.c.build_id == build_id
+                    ),
+                    select(models.TestTask.repository_id).where(
+                        models.TestTask.build_task_id.in_(task_ids),
+                        models.TestTask.repository_id.is_not(None),
+                    ),
+                )
             )
         )
+        .scalars()
+        .all()
     )
-    await db.execute(
-        delete(models.Repository).where(models.Repository.id.in_(repo_ids))
+    # The modules of a modular build are created for this build only
+    module_ids = (
+        (
+            await db.execute(
+                select(models.BuildTaskRpmModuleMapping.c.rpm_module_id)
+                .where(
+                    models.BuildTaskRpmModuleMapping.c.build_task_id.in_(
+                        task_ids
+                    )
+                )
+                .distinct()
+            )
+        )
+        .scalars()
+        .all()
     )
-    await db.execute(
-        delete(models.BuildTask).where(models.BuildTask.build_id == build_id)
+    statements = (
+        delete(models.BuildRepo).where(models.BuildRepo.c.build_id == build_id),
+        delete(models.BuildPlatformFlavour).where(
+            models.BuildPlatformFlavour.c.build_id == build_id
+        ),
+        delete(models.SignTask).where(models.SignTask.build_id == build_id),
+        delete(models.BinaryRpm).where(models.BinaryRpm.build_id == build_id),
+        delete(models.SourceRpm).where(models.SourceRpm.build_id == build_id),
+        delete(models.PerformanceStats).where(
+            models.PerformanceStats.build_task_id.in_(task_ids)
+        ),
+        delete(models.PerformanceStats).where(
+            models.PerformanceStats.test_task_id.in_(test_task_ids)
+        ),
+        delete(models.TestTaskArtifact).where(
+            models.TestTaskArtifact.test_task_id.in_(test_task_ids)
+        ),
+        delete(models.TestTask).where(
+            models.TestTask.build_task_id.in_(task_ids)
+        ),
+        # errata_to_albs_packages and new_errata_to_albs_packages
+        # rows go away with the artifacts (ON DELETE CASCADE)
+        delete(models.BuildTaskArtifact).where(
+            models.BuildTaskArtifact.build_task_id.in_(task_ids)
+        ),
+        delete(models.BuildTaskDependency).where(
+            sqlalchemy.or_(
+                models.BuildTaskDependency.c.build_task_id.in_(task_ids),
+                models.BuildTaskDependency.c.build_task_dependency.in_(
+                    task_ids
+                ),
+            )
+        ),
+        delete(models.BuildTaskRpmModuleMapping).where(
+            models.BuildTaskRpmModuleMapping.c.build_task_id.in_(task_ids)
+        ),
+    )
+    for statement in statements:
+        await db.execute(statement)
+    if repo_ids:
+        await db.execute(
+            delete(models.Repository).where(models.Repository.id.in_(repo_ids))
+        )
+    ref_ids = (
+        (
+            await db.execute(
+                delete(models.BuildTask)
+                .where(models.BuildTask.build_id == build_id)
+                .returning(models.BuildTask.ref_id)
+            )
+        )
+        .scalars()
+        .all()
     )
     await db.execute(
         delete(models.BuildDependency).where(
@@ -482,44 +505,39 @@ async def remove_build_data(db: AsyncSession, build: models.Build):
             )
         )
     )
-    await db.execute(
-        delete(models.BuildTaskRef).where(
-            models.BuildTaskRef.id.in_(build_task_ref_ids)
+    if ref_ids:
+        await db.execute(
+            delete(models.BuildTaskRef).where(
+                models.BuildTaskRef.id.in_(set(ref_ids))
+            )
         )
-    )
+    if module_ids:
+        # Keep a module another build task still uses
+        await db.execute(
+            delete(models.RpmModule).where(
+                models.RpmModule.id.in_(module_ids),
+                ~sqlalchemy.exists().where(
+                    models.BuildTaskRpmModuleMapping.c.rpm_module_id
+                    == models.RpmModule.id
+                ),
+            )
+        )
     await db.execute(delete(models.Build).where(models.Build.id == build_id))
-    # FIXME
-    # it seems we cannot just delete any files because
-    # https://docs.pulpproject.org/pulpcore/restapi.html#tag/Content:-Files
-    # does not content delete option, but artifact does:
-    # https://docs.pulpproject.org/pulpcore/restapi.html#operation/
-    # artifacts_delete
-    # "Remove Artifact only if it is not associated with any Content."
-    # for artifact in artifacts:
-    # await pulp_client.remove_artifact(artifact)
-    try:
-        await remove_repos_from_pulp(repos)
-    except Exception as err:
-        logging.exception("Cannot delete repo from pulp: %s", err)
+    return pulp_repos
 
 
 async def remove_build_job(db: AsyncSession, build_id: int):
-    query_bj = (
-        select(models.Build)
-        .where(models.Build.id == build_id)
-        .options(
-            selectinload(models.Build.tasks).selectinload(
-                models.BuildTask.artifacts
-            ),
-            selectinload(models.Build.repos),
-            selectinload(models.Build.products),
-            selectinload(models.Build.tasks)
-            .selectinload(models.BuildTask.test_tasks)
-            .selectinload(models.TestTask.artifacts),
+    build = (
+        (
+            await db.execute(
+                select(models.Build)
+                .where(models.Build.id == build_id)
+                .options(selectinload(models.Build.products))
+            )
         )
+        .scalars()
+        .first()
     )
-    build = await db.execute(query_bj)
-    build = build.scalars().first()
     if build is None:
         raise DataNotFoundError(f'Build with {build_id} not found')
     if build.products:
@@ -530,4 +548,31 @@ async def remove_build_job(db: AsyncSession, build_id: int):
         )
     if build.released:
         raise BuildError(f"Build with {build_id} is released")
-    await remove_build_data(db, build)
+    pulp_repos = await remove_build_data(db, build_id)
+    # Pulp repositories are removed in the background and only after
+    # the build is gone from the database, so a failed deletion leaves
+    # an orphan in Pulp rather than a build pointing to nothing
+    await db.commit()
+    queue_pulp_repos_removal(build_id, pulp_repos)
+
+
+def queue_pulp_repos_removal(
+    build_id: int,
+    pulp_repos: typing.List[typing.Dict[str, str]],
+):
+    """
+    Queue the removal of the Pulp repositories of a build deleted and
+    committed already. A failure to queue it doesn't undo the deletion:
+    the repositories are logged to be removed from Pulp by hand.
+    """
+    if not pulp_repos:
+        return
+    try:
+        remove_build_pulp_repos.send(pulp_repos)
+    except Exception:
+        logging.exception(
+            'Build %d is deleted, but the removal of its Pulp repositories '
+            'cannot be queued, remove them by hand: %s',
+            build_id,
+            ' '.join(repo['pulp_href'] for repo in pulp_repos),
+        )

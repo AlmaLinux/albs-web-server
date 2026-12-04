@@ -154,6 +154,7 @@ PlatformRepo = sqlalchemy.Table(
         sqlalchemy.Integer,
         sqlalchemy.ForeignKey("repositories.id"),
         primary_key=True,
+        index=True,
     ),
 )
 
@@ -171,6 +172,7 @@ FlavourRepo = sqlalchemy.Table(
         sqlalchemy.Integer,
         sqlalchemy.ForeignKey("repositories.id"),
         primary_key=True,
+        index=True,
     ),
 )
 
@@ -188,6 +190,7 @@ BuildPlatformFlavour = sqlalchemy.Table(
         sqlalchemy.Integer,
         sqlalchemy.ForeignKey("builds.id"),
         primary_key=True,
+        index=True,
     ),
 )
 
@@ -407,6 +410,7 @@ BuildRepo = sqlalchemy.Table(
         sqlalchemy.Integer,
         sqlalchemy.ForeignKey("repositories.id"),
         primary_key=True,
+        index=True,
     ),
 )
 
@@ -424,6 +428,7 @@ BuildDependency = sqlalchemy.Table(
         sqlalchemy.Integer,
         sqlalchemy.ForeignKey("builds.id"),
         primary_key=True,
+        index=True,
     ),
 )
 
@@ -507,6 +512,7 @@ BuildTaskDependency = sqlalchemy.Table(
         sqlalchemy.Integer,
         sqlalchemy.ForeignKey("build_tasks.id"),
         primary_key=True,
+        index=True,
     ),
 )
 
@@ -531,6 +537,7 @@ BuildTaskRpmModuleMapping = sqlalchemy.Table(
             name="build_tasks_rpm_modules_mapping_rpm_module_id_fkey",
         ),
         primary_key=True,
+        index=True,
     ),
 )
 
@@ -709,6 +716,7 @@ class SourceRpm(Base):
         sqlalchemy.Integer,
         sqlalchemy.ForeignKey("build_artifacts.id"),
         nullable=False,
+        index=True,
     )
     artifact: Mapped["BuildTaskArtifact"] = relationship("BuildTaskArtifact")
     binary_rpms: Mapped[List["BinaryRpm"]] = relationship(
@@ -721,19 +729,24 @@ class BinaryRpm(Base):
 
     id: Mapped[int] = mapped_column(sqlalchemy.Integer, primary_key=True)
     build_id: Mapped[int] = mapped_column(
-        sqlalchemy.Integer, sqlalchemy.ForeignKey("builds.id"), nullable=False
+        sqlalchemy.Integer,
+        sqlalchemy.ForeignKey("builds.id"),
+        nullable=False,
+        index=True,
     )
     build: Mapped["Build"] = relationship("Build", back_populates="binary_rpms")
     artifact_id: Mapped[int] = mapped_column(
         sqlalchemy.Integer,
         sqlalchemy.ForeignKey("build_artifacts.id"),
         nullable=False,
+        index=True,
     )
     artifact: Mapped["BuildTaskArtifact"] = relationship("BuildTaskArtifact")
     source_rpm_id: Mapped[int] = mapped_column(
         sqlalchemy.Integer,
         sqlalchemy.ForeignKey("source_rpms.id"),
         nullable=False,
+        index=True,
     )
     source_rpm: Mapped["SourceRpm"] = relationship(
         "SourceRpm", back_populates="binary_rpms"
@@ -1022,6 +1035,7 @@ ProductRepositories = sqlalchemy.Table(
             name="fk_product_repositories_repositories_id",
         ),
         primary_key=True,
+        index=True,
     ),
 )
 
@@ -1045,6 +1059,7 @@ ProductBuilds = sqlalchemy.Table(
             name="fk_product_packages_builds_id",
         ),
         primary_key=True,
+        index=True,
     ),
 )
 
@@ -1186,6 +1201,7 @@ class TestTask(TimeMixin, Base):
         sqlalchemy.Integer,
         sqlalchemy.ForeignKey("repositories.id", name="test_task_repo_fk"),
         nullable=True,
+        index=True,
     )
     repository: Mapped["Repository"] = relationship("Repository")
     scheduled_at: Mapped[Optional[datetime.datetime]] = mapped_column(
@@ -1204,6 +1220,7 @@ class TestTaskArtifact(Base):
         sqlalchemy.Integer,
         sqlalchemy.ForeignKey("test_tasks.id"),
         nullable=False,
+        index=True,
     )
     test_task: Mapped["TestTask"] = relationship(
         "TestTask", back_populates="artifacts"
@@ -1411,7 +1428,10 @@ class SignTask(TimeMixin, Base):
 
     id: Mapped[int] = mapped_column(sqlalchemy.Integer, primary_key=True)
     build_id: Mapped[int] = mapped_column(
-        sqlalchemy.Integer, sqlalchemy.ForeignKey("builds.id"), nullable=False
+        sqlalchemy.Integer,
+        sqlalchemy.ForeignKey("builds.id"),
+        nullable=False,
+        index=True,
     )
     build: Mapped["Build"] = relationship("Build")
     sign_key_id: Mapped[int] = mapped_column(
@@ -1462,6 +1482,7 @@ class RepoExporter(Base):
         sqlalchemy.Integer,
         sqlalchemy.ForeignKey("repositories.id"),
         nullable=False,
+        index=True,
     )
     repository: Mapped["Repository"] = relationship("Repository")
     fs_exporter_href: Mapped[str] = mapped_column(
@@ -1760,6 +1781,7 @@ class NewErrataToALBSPackage(Base):
             ondelete="CASCADE",
         ),
         nullable=True,
+        index=True,
     )
     build_artifact: Mapped["BuildTaskArtifact"] = relationship(
         "BuildTaskArtifact"
@@ -2052,6 +2074,7 @@ class ErrataToALBSPackage(Base):
             ondelete="CASCADE",
         ),
         nullable=True,
+        index=True,
     )
     build_artifact: Mapped["BuildTaskArtifact"] = relationship(
         "BuildTaskArtifact"
