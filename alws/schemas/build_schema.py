@@ -218,9 +218,9 @@ class BuildTask(BaseModel):
 
 
 class BuildOwner(BaseModel):
+    # Builds are listed publicly, so no contact details here.
     id: int
     username: str
-    email: str
 
     class Config:
         from_attributes = True

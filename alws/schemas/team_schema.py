@@ -3,7 +3,7 @@ import typing
 from pydantic import BaseModel
 
 from alws.schemas.role_schema import Role
-from alws.schemas.user_schema import User
+from alws.schemas.user_schema import PublicUser
 
 __all__ = ['Team', 'TeamCreate']
 
@@ -25,8 +25,8 @@ class TeamProduct(BaseModel):
 class Team(BaseModel):
     id: int
     name: str
-    members: typing.Optional[typing.List[User]] = None
-    owner: typing.Optional[User] = None
+    members: typing.Optional[typing.List[PublicUser]] = None
+    owner: typing.Optional[PublicUser] = None
     products: typing.List[TeamProduct] = []
     roles: typing.Optional[typing.List[Role]] = None
 
@@ -41,4 +41,4 @@ class TeamResponse(BaseModel):
 
 
 class TeamMembersUpdate(BaseModel):
-    members_to_update: typing.List[User] = []
+    members_to_update: typing.List[PublicUser] = []

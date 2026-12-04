@@ -2,11 +2,40 @@ import typing
 
 from pydantic import BaseModel
 
-__all__ = ['User', 'LoginGithub', 'UserOpResult']
+__all__ = [
+    'LoginGithub',
+    'PublicUser',
+    'User',
+    'UserListItem',
+    'UserOpResult',
+]
 
 
 class LoginGithub(BaseModel):
     code: str
+
+
+class PublicUser(BaseModel):
+    """User fields that are safe to return to any caller."""
+
+    id: int
+    username: str
+
+    class Config:
+        from_attributes = True
+
+
+class UserListItem(PublicUser):
+    """Entry of the users list.
+
+    Contact and account details are filled in only for superusers;
+    a regular user additionally sees the superuser flag of their own
+    account, which the frontend uses to detect admin rights.
+    """
+
+    email: typing.Optional[str] = None
+    is_active: typing.Optional[bool] = None
+    is_superuser: typing.Optional[bool] = None
 
 
 class User(BaseModel):

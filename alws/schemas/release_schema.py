@@ -5,7 +5,7 @@ from pydantic import BaseModel
 
 from alws.schemas.perf_stats_schema import PerformanceStats
 from alws.schemas.platform_schema import Platform
-from alws.schemas.user_schema import User
+from alws.schemas.user_schema import PublicUser
 
 __all__ = [
     'Release',
@@ -32,7 +32,7 @@ class Release(BaseModel):
     build_ids: typing.List[int]
     build_task_ids: typing.Optional[typing.List[int]] = []
     plan: typing.Optional[typing.Dict[str, typing.Any]] = None
-    owner: User
+    owner: PublicUser
     platform: Platform
     product: ReleaseProduct
     performance_stats: typing.Optional[typing.List[PerformanceStats]] = None
