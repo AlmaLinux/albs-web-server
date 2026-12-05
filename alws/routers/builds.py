@@ -3,6 +3,7 @@ import typing
 import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi_sqla import AsyncSessionDependency
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import models
@@ -173,4 +174,16 @@ async def remove_build(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
+        )
+    except IntegrityError as exc:
+        # Some row still references the build, name it instead of a 500
+        cause = getattr(exc.orig, '__cause__', None)
+        table = getattr(cause, 'table_name', None)
+        reference = f' from table "{table}"' if table else ''
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f'Cannot delete build {build_id}, '
+                f'it is still referenced{reference}'
+            ),
         )

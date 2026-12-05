@@ -120,6 +120,18 @@ async def check_valuable_artifacts(user_id: int, db: AsyncSession):
     )
     user_artifacts['released_builds'] = len(released_builds)
 
+    # A build in a product can't be removed, see remove_build_job()
+    user_artifacts['builds_in_products'] = (
+        await db.execute(
+            select(func.count(models.ProductBuilds.c.build_id.distinct()))
+            .join(
+                models.Build,
+                models.Build.id == models.ProductBuilds.c.build_id,
+            )
+            .where(models.Build.owner_id == user_id)
+        )
+    ).scalar()
+
     # Check if other users have linked builds from this user
     build_ids = (
         (
