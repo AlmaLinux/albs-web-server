@@ -17,6 +17,7 @@ from alws.errors import (
 )
 from alws.perms import actions
 from alws.perms.authorization import can_perform
+from alws.crud.user import get_user
 from alws.release_planner import get_releaser_class
 from alws.schemas import release_schema
 
@@ -286,6 +287,43 @@ async def revert_release(
     product = await __get_product(db, release.product_id)
     releaser = get_releaser_class(product)(db)
     await releaser.revert_release(release_id, user_id)
+
+
+async def check_release_permission(
+    db: AsyncSession,
+    release_id: int,
+    user: models.User,
+) -> models.Release:
+    """
+    Returns the release if the user may commit or revert it, the same check
+    the release planner makes in the background. It has to be made before
+    the release is marked as in progress: a denial in the worker doesn't
+    undo that, and the release would stay in progress for good.
+    """
+    release = (
+        (
+            await db.execute(
+                select(models.Release)
+                .where(models.Release.id == release_id)
+                .options(
+                    selectinload(models.Release.owner),
+                    selectinload(models.Release.team)
+                    .selectinload(models.Team.roles)
+                    .selectinload(models.UserRole.actions),
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if release is None:
+        raise DataNotFoundError(f"Release with ID {release_id} not found")
+    db_user = await get_user(db, user_id=user.id)
+    if not can_perform(release, db_user, actions.ReleaseToProduct.name):
+        raise PermissionDenied(
+            "User does not have permissions to commit or revert this release"
+        )
+    return release
 
 
 async def remove_release(

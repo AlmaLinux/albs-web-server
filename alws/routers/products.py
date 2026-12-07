@@ -11,8 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws.auth import get_current_user
 from alws.crud import products, sign_task
+from alws.crud.teams import get_teams
+from alws.crud.user import get_user
 from alws.dependencies import get_async_db_key
 from alws.models import User
+from alws.perms import actions
+from alws.perms.authorization import can_perform
+from alws.perms.enforcement import deny
 from alws.schemas import (
     product_schema,
     sign_schema,
@@ -47,12 +52,39 @@ async def get_products(
     )
 
 
+async def _check_product_create(
+    db: AsyncSession,
+    product: product_schema.ProductCreate,
+    user: User,
+):
+    """
+    Only a superuser creates a product on behalf of someone else. A product
+    joins the team named after it when that team exists already, so creating
+    one must not let a user attach products to a team they can't manage.
+    """
+    if user.is_superuser:
+        return
+    product.owner_id = user.id
+    existing_teams = await get_teams(db, name=f'{product.name}_team')
+    if not existing_teams:
+        return
+    db_user = await get_user(db, user_id=user.id)
+    if not can_perform(existing_teams[0], db_user, actions.UpdateTeam.name):
+        deny(
+            f'Team {existing_teams[0].name} exists already '
+            'and the user cannot manage it',
+            check='product:create_in_existing_team',
+            user_id=user.id,
+        )
+
+
 @public_router.post("/", response_model=product_schema.Product)
 async def create_product(
     product: product_schema.ProductCreate,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
     user: User = Depends(get_current_user),
 ):
+    await _check_product_create(db, product, user)
     db_product = await products.create_product(db, product)
     await sign_task.create_gen_key_task(
         db=db,

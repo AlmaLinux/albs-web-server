@@ -14,6 +14,7 @@ from alws.crud import platform as platform_crud
 from alws.crud import platform_flavors as flavors_crud
 from alws.dependencies import get_async_db_key, get_redis
 from alws.errors import BuildError, DataNotFoundError
+from alws.perms import actions
 from alws.schemas import build_schema
 
 router = APIRouter(
@@ -133,7 +134,11 @@ async def get_build_releases(
 async def restart_failed_build_items(
     build_id: int,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: models.User = Depends(get_current_user),
 ):
+    await build_crud.check_build_permission(
+        db, build_id, user, actions.CreateBuild
+    )
     return await build_node.update_failed_build_items(db, build_id)
 
 
@@ -143,7 +148,11 @@ async def cancel_idle_build_items(
     session: AsyncSession = Depends(
         AsyncSessionDependency(key=get_async_db_key())
     ),
+    user: models.User = Depends(get_current_user),
 ):
+    await build_crud.check_build_permission(
+        session, build_id, user, actions.CreateBuild
+    )
     await build_node.mark_build_tasks_as_cancelled(session, build_id)
 
 
@@ -154,7 +163,11 @@ async def cancel_idle_build_items(
 async def parallel_restart_failed_build_items(
     build_id: int,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: models.User = Depends(get_current_user),
 ):
+    await build_crud.check_build_permission(
+        db, build_id, user, actions.CreateBuild
+    )
     return await build_node.update_failed_build_items_in_parallel(db, build_id)
 
 
@@ -162,7 +175,11 @@ async def parallel_restart_failed_build_items(
 async def remove_build(
     build_id: int,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: models.User = Depends(get_current_user),
 ):
+    await build_crud.check_build_permission(
+        db, build_id, user, actions.DeleteBuild
+    )
     try:
         await build_crud.remove_build_job(db, build_id)
     except DataNotFoundError as exc:

@@ -3,7 +3,7 @@ import json
 import typing
 import uuid
 
-from fastapi import APIRouter, Depends, WebSocket
+from fastapi import APIRouter, Depends, WebSocket, status
 from fastapi_sqla import AsyncSessionDependency
 from redis import asyncio as aioredis
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +12,10 @@ from alws import dramatiq
 from alws.auth import get_current_user
 from alws.crud import sign_task
 from alws.dependencies import get_async_db_key, get_redis
+from alws.models import User
+from alws.perms import actions
+from alws.perms.dependencies import is_service_websocket, require_service
+from alws.perms.enforcement import deny
 from alws.schemas import sign_schema
 
 router = APIRouter(
@@ -46,6 +50,7 @@ async def create_sign_task(
 @router.post(
     '/get_sign_task/',
     response_model=typing.Union[sign_schema.AvailableSignTask, dict],
+    dependencies=[Depends(require_service)],
 )
 async def get_available_sign_task(
     payload: sign_schema.SignTaskGet,
@@ -62,6 +67,7 @@ async def get_available_sign_task(
 @router.post(
     '/{sign_task_id}/complete/',
     response_model=sign_schema.SignTaskCompleteResponse,
+    dependencies=[Depends(require_service)],
 )
 async def complete_sign_task(
     sign_task_id: int,
@@ -87,7 +93,19 @@ async def complete_sign_task(
 async def create_small_sign_task(
     payload: sign_schema.SyncSignTaskRequest,
     redis: aioredis.Redis = Depends(get_redis),
+    db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(get_current_user),
 ):
+    # The content is signed as is, so the caller must be allowed
+    # to use the very key it asks for
+    if not await sign_task.can_use_key_for_sync_sign(
+        db, user, payload.pgp_keyid
+    ):
+        deny(
+            'User does not have permissions to use this sign key',
+            check=f'sync_sign:{actions.UseSignKey.name}',
+            user_id=user.id,
+        )
     task_id = str(uuid.uuid1())
     task_payload = {
         'task_id': task_id,
@@ -108,10 +126,18 @@ async def create_small_sign_task(
         return json.loads(message['data'])
 
 
-@router.websocket('/sign_task_queue/')
+# The websocket is registered on the public router and authenticates
+# the caller itself: the HTTP bearer dependency of the private router
+# needs a Request, which a websocket connection doesn't have.
+@public_router.websocket('/sign_task_queue/')
 async def iter_sync_sign_tasks(
     websocket: WebSocket, redis: aioredis.Redis = Depends(get_redis)
 ):
+    # Whoever reads this queue gets the content to sign and answers
+    # with the signatures, so only a sign node may connect
+    if not await is_service_websocket(websocket):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
     await websocket.accept()
     pubsub = redis.pubsub()
     await pubsub.subscribe('small_sign_tasks')
@@ -130,6 +156,7 @@ async def iter_sync_sign_tasks(
 @router.post(
     '/community/get_gen_sign_key_task/',
     response_model=typing.Union[dict, sign_schema.AvailableGenKeyTask],
+    dependencies=[Depends(require_service)],
 )
 async def get_avaiable_gen_key_task(
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
@@ -149,6 +176,7 @@ async def get_avaiable_gen_key_task(
 @router.post(
     '/community/{gen_key_task_id}/complete/',
     response_model=sign_schema.SignKey,
+    dependencies=[Depends(require_service)],
 )
 async def complete_gen_key_task(
     gen_key_task_id: int,

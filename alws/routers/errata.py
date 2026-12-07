@@ -23,6 +23,7 @@ from alws.dramatiq import (
     reset_records_threshold,
     update_errata_references,
 )
+from alws.perms.dependencies import require_errata_admin
 from alws.schemas import errata_schema
 
 router = APIRouter(
@@ -37,7 +38,11 @@ public_router = APIRouter(
 )
 
 
-@router.post("/new/", response_model=errata_schema.CreateErrataResponse)
+@router.post(
+    "/new/",
+    response_model=errata_schema.CreateErrataResponse,
+    dependencies=[Depends(require_errata_admin)],
+)
 async def create_new_errata_record(
     errata: errata_schema.BaseErrataRecord
 ):
@@ -55,7 +60,11 @@ async def create_new_errata_record(
         return {"ok": False, "error": str(e)}
 
 
-@router.post("/", response_model=errata_schema.CreateErrataResponse)
+@router.post(
+    "/",
+    response_model=errata_schema.CreateErrataResponse,
+    dependencies=[Depends(require_errata_admin)],
+)
 async def create_errata_record(
     errata: errata_schema.BaseErrataRecord
 ):
@@ -180,7 +189,11 @@ async def get_updateinfo_xml(
     return updateinfo_xml
 
 
-@router.post("/update/", response_model=errata_schema.ErrataRecord)
+@router.post(
+    "/update/",
+    response_model=errata_schema.ErrataRecord,
+    dependencies=[Depends(require_errata_admin)],
+)
 async def update_errata_record(
     errata: errata_schema.UpdateErrataRequest,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
@@ -188,7 +201,11 @@ async def update_errata_record(
     return await errata_crud.update_errata_record(db, errata)
 
 
-@router.post("/update_references/", response_model=errata_schema.ErrataRecord)
+@router.post(
+    "/update_references/",
+    response_model=errata_schema.ErrataRecord,
+    dependencies=[Depends(require_errata_admin)],
+)
 async def update_errata_record_references(
     payload: errata_schema.UpdateErrataReferencesRequest,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
@@ -236,6 +253,7 @@ async def list_all_errata_records(
 @router.post(
     "/update_package_status/",
     response_model=errata_schema.ChangeErrataPackageStatusResponse,
+    dependencies=[Depends(require_errata_admin)],
 )
 async def update_package_status(
     packages: List[errata_schema.ChangeErrataPackageStatusRequest],
@@ -252,6 +270,7 @@ async def update_package_status(
 @router.post(
     "/release_new_record/{record_id}/",
     response_model=errata_schema.ReleaseErrataRecordResponse,
+    dependencies=[Depends(require_errata_admin)],
 )
 async def release_new_errata_record(
     record_id: str,
@@ -282,6 +301,7 @@ async def release_new_errata_record(
 @router.post(
     "/release_record/{record_id}/",
     response_model=errata_schema.ReleaseErrataRecordResponse,
+    dependencies=[Depends(require_errata_admin)],
 )
 async def release_errata_record(
     record_id: str,
@@ -311,6 +331,7 @@ async def release_errata_record(
 
 @router.post(
     "/bulk_release_new_records/",
+    dependencies=[Depends(require_errata_admin)],
 )
 async def bulk_release_new_errata_records(
     records_ids: List[str],
@@ -334,7 +355,10 @@ async def bulk_release_new_errata_records(
     return {"message": message}
 
 
-@router.post("/bulk_release_records/")
+@router.post(
+    "/bulk_release_records/",
+    dependencies=[Depends(require_errata_admin)],
+)
 async def bulk_release_errata_records(
     records_ids: List[str],
     force: bool = False,
@@ -357,7 +381,10 @@ async def bulk_release_errata_records(
     return {"message": message}
 
 
-@router.post('/reset-matched-packages')
+@router.post(
+    '/reset-matched-packages',
+    dependencies=[Depends(require_errata_admin)],
+)
 async def reset_matched_packages(
     record_id: str,
     platform_id: int,
@@ -373,7 +400,10 @@ async def reset_matched_packages(
     return {'message': f'Packages for record {record_id} have been matched'}
 
 
-@router.post('/reset-matched-packages-multiple')
+@router.post(
+    '/reset-matched-packages-multiple',
+    dependencies=[Depends(require_errata_admin)],
+)
 async def reset_matched_erratas_packages_threshold(
     issued_date,
     session: AsyncSession = Depends(

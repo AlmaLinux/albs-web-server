@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from alws.auth import get_current_user
 from alws.crud import platform_flavors as pf_crud
 from alws.dependencies import get_async_db_key
+from alws.perms.dependencies import require_platform_admin
 from alws.schemas import platform_flavors_schema as pf_schema
 
 router = APIRouter(
@@ -16,7 +17,11 @@ router = APIRouter(
 )
 
 
-@router.post('/', response_model=pf_schema.FlavourResponse)
+@router.post(
+    '/',
+    response_model=pf_schema.FlavourResponse,
+    dependencies=[Depends(require_platform_admin)],
+)
 async def create_flavour(
     flavour: pf_schema.CreateFlavour,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
@@ -24,7 +29,11 @@ async def create_flavour(
     return await pf_crud.create_flavour(db, flavour)
 
 
-@router.patch('/', response_model=pf_schema.FlavourResponse)
+@router.patch(
+    '/',
+    response_model=pf_schema.FlavourResponse,
+    dependencies=[Depends(require_platform_admin)],
+)
 async def update_flavour(
     flavour: pf_schema.UpdateFlavour,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),

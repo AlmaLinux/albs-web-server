@@ -4,16 +4,18 @@ from fastapi import APIRouter, Depends
 from fastapi_sqla import AsyncSessionDependency
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from alws.auth import get_current_user
 from alws.crud import platform as pl_crud
 from alws.crud import repository
 from alws.dependencies import get_async_db_key
+from alws.perms.dependencies import require_platform_admin
 from alws.schemas import platform_schema
 
+# A platform defines the mock configuration and the repositories
+# of every build made for it
 router = APIRouter(
     prefix='/platforms',
     tags=['platforms'],
-    dependencies=[Depends(get_current_user)],
+    dependencies=[Depends(require_platform_admin)],
 )
 
 public_router = APIRouter(

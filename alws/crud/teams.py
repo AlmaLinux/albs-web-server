@@ -18,6 +18,7 @@ from alws.perms.roles import (
     Manager,
     Observer,
     ProductMaintainer,
+    RolesList,
     Signer,
 )
 from alws.schemas import team_schema
@@ -59,13 +60,7 @@ def get_team_role_name(team_name: str, role_name: str):
 
 
 async def create_team_roles(session: AsyncSession, team_name: str):
-    required_roles = (
-        Contributor,
-        Manager,
-        Observer,
-        ProductMaintainer,
-        Signer,
-    )
+    required_roles = RolesList
     new_role_names = [
         get_team_role_name(team_name, role.name) for role in required_roles
     ]
@@ -152,7 +147,8 @@ async def create_team(
         raise TeamError(f'Team={payload.team_name} already exist')
 
     team_roles = await create_team_roles(session, payload.team_name)
-    manager_role = [r for r in team_roles if 'manager' in r.name][0]
+    manager_role_name = get_team_role_name(payload.team_name, Manager.name)
+    manager_role = next(r for r in team_roles if r.name == manager_role_name)
 
     new_team = Team(name=payload.team_name)
     new_team.owner = owner

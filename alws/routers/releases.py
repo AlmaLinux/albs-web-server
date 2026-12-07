@@ -1,6 +1,6 @@
 import typing
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi_sqla import AsyncSessionDependency
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +11,7 @@ from alws.constants import ReleaseStatus
 from alws.crud import release as r_crud
 from alws.dependencies import get_async_db_key
 from alws.dramatiq import execute_release_plan, revert_release
+from alws.errors import DataNotFoundError
 from alws.schemas import release_schema
 
 router = APIRouter(
@@ -23,6 +24,20 @@ public_router = APIRouter(
     prefix="/releases",
     tags=["releases"],
 )
+
+
+async def _check_release_permission(
+    db: AsyncSession,
+    release_id: int,
+    user: models.User,
+):
+    try:
+        await r_crud.check_release_permission(db, release_id, user)
+    except DataNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        )
 
 
 # TODO: add pulp db loader
@@ -97,6 +112,7 @@ async def commit_release(
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
     user: models.User = Depends(get_current_user),
 ):
+    await _check_release_permission(db, release_id, user)
     # it's ugly hack for updating release status before execution in background
     await db.execute(
         update(models.Release)
@@ -119,6 +135,7 @@ async def revert_db_release(
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
     user: models.User = Depends(get_current_user),
 ):
+    await _check_release_permission(db, release_id, user)
     # it's ugly hack for updating release status before execution in background
     await db.execute(
         update(models.Release)

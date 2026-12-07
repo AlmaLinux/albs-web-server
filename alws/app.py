@@ -13,6 +13,7 @@ from alws.auth.oauth.github import get_github_oauth_client
 from alws.auth.schemas import UserRead
 from alws.config import settings
 from alws.middlewares import handlers
+from alws.perms.enforcement import RequestPathMiddleware
 from alws.utils.limiter import limiter_shutdown, limiter_startup
 from alws.utils.metrics import PrometheusMiddleware, metrics_app
 from alws.utils.sentry import sentry_init
@@ -42,6 +43,7 @@ app.add_event_handler("startup", limiter_startup)
 app.add_event_handler("shutdown", limiter_shutdown)
 app.add_middleware(ExceptionMiddleware, handlers=handlers)
 app.add_middleware(PrometheusMiddleware)
+app.add_middleware(RequestPathMiddleware)
 app.mount("/metrics", metrics_app())
 fastapi_sqla_setup(app)
 
@@ -87,7 +89,7 @@ app.include_router(
         github_client,
         UserRead,
         settings.jwt_secret,
-        requires_verification=False,
+        requires_verification=True,
     ),
     prefix=AUTH_PREFIX + '/associate/github',
     tags=[AUTH_TAG],
@@ -109,7 +111,7 @@ app.include_router(
         almalinux_client,
         UserRead,
         settings.jwt_secret,
-        requires_verification=False,
+        requires_verification=True,
     ),
     prefix=AUTH_PREFIX + '/associate/almalinux',
     tags=[AUTH_TAG],

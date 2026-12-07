@@ -34,6 +34,9 @@ __all__ = [
     'UseSignKey',
     'UpdateTest',
     'DeleteTest',
+    'ManageErrata',
+    'ManagePlatforms',
+    'ActAsService',
 ]
 
 
@@ -165,6 +168,27 @@ DeleteTest = Action(
     description='Ability to delete a test',
 )
 
+# System-wide actions. They are not bound to an object: the roles holding
+# them count only in the default team, see alws.perms.dependencies
+ManageErrata = Action(
+    name='manage_errata',
+    description='Ability to create, update and release errata',
+)
+ManagePlatforms = Action(
+    name='manage_platforms',
+    description=(
+        'Ability to manage platforms, platform flavors, sign keys '
+        'and repository exporters'
+    ),
+)
+ActAsService = Action(
+    name='act_as_service',
+    description=(
+        'Ability to take and complete build, sign and test tasks '
+        'as a build node, a sign node or a test system'
+    ),
+)
+
 
 ActionsList = [
     # build actions
@@ -202,6 +226,10 @@ ActionsList = [
     # test actions
     UpdateTest,
     DeleteTest,
+    # system-wide actions
+    ManageErrata,
+    ManagePlatforms,
+    ActAsService,
 ]
 
 ActionsMaskMapping = {
@@ -240,4 +268,8 @@ ActionsMaskMapping = {
     # test actions mask
     UpdateTest.name: Permissions.WRITE,
     DeleteTest.name: Permissions.DELETE,
+    # system-wide actions mask
+    ManageErrata.name: Permissions.WRITE,
+    ManagePlatforms.name: Permissions.WRITE,
+    ActAsService.name: Permissions.WRITE,
 }

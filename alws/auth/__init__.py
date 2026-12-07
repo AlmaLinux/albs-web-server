@@ -2,7 +2,6 @@ from fastapi_users import FastAPIUsers
 
 from alws.auth.backend import (
     BearerBackend,
-    CookieBackend,
     JWTBackend,
     OptionalJWTBackend,
 )
@@ -17,9 +16,14 @@ __all__ = [
 ]
 
 
+# The 'albs' cookie only hands the token over to the frontend after an
+# OAuth login (CookieBackend stays the login backend of the OAuth routers):
+# the frontend reads it, drops it and sends the token in the Authorization
+# header. It is not accepted as API credentials, so a request a browser
+# sends with it on its own (CSRF) authenticates nobody.
 AuthRoutes = FastAPIUsers(
     get_user_manager=get_user_manager,
-    auth_backends=(JWTBackend, CookieBackend, BearerBackend)
+    auth_backends=(JWTBackend, BearerBackend),
 )
 
 get_current_user = AuthRoutes.current_user(active=True, verified=True)
@@ -32,7 +36,7 @@ get_current_superuser = AuthRoutes.current_user(
 # an Authorization header before fastapi-users sees optional=True.
 _OptionalAuthRoutes = FastAPIUsers(
     get_user_manager=get_user_manager,
-    auth_backends=(OptionalJWTBackend, CookieBackend, BearerBackend),
+    auth_backends=(OptionalJWTBackend, BearerBackend),
 )
 get_optional_user = _OptionalAuthRoutes.current_user(
     active=True, verified=True, optional=True

@@ -88,7 +88,11 @@ class RedirectCookieTransport(CookieTransport):
 
 
 def get_cookie_transport(
-    cookie_max_age: int = 86400, cookie_name: str = 'albs'
+    # The cookie only carries the token from the OAuth callback to the
+    # frontend page that reads it right away, so it needn't outlive that.
+    # It stays readable from JS (httponly off) because that page reads it.
+    cookie_max_age: int = 300,
+    cookie_name: str = 'albs',
 ):
     cookie_secure = True
     parsed_url = urlparse(settings.frontend_baseurl)

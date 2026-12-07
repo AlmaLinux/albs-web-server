@@ -26,6 +26,7 @@ from alws.errors import (
 )
 from alws.perms import actions
 from alws.perms.authorization import can_perform
+from alws.perms.dependencies import has_system_action
 from alws.pulp_models import RpmPackage
 from alws.schemas import sign_schema
 from alws.utils.copr import create_product_sign_key_repo
@@ -206,6 +207,42 @@ async def create_sign_task(
         .options(selectinload(models.SignTask.sign_key))
     )
     return sign_tasks.scalars().first()
+
+
+async def can_use_key_for_sync_sign(
+    db: AsyncSession,
+    user: models.User,
+    keyid: str,
+) -> bool:
+    """
+    Tells if the user can have arbitrary content signed with the key:
+    either it's a service account, or the user may use the key itself.
+    """
+    if await has_system_action(db, user, actions.ActAsService):
+        return True
+    sign_key = (
+        (
+            await db.execute(
+                select(models.SignKey)
+                .where(
+                    models.SignKey.keyid == keyid,
+                    models.SignKey.active.is_(True),
+                )
+                .options(
+                    selectinload(models.SignKey.owner),
+                    selectinload(models.SignKey.roles).selectinload(
+                        models.UserRole.actions
+                    ),
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if not sign_key or not sign_key.owner:
+        return False
+    db_user = await get_user(db, user.id)
+    return can_perform(sign_key, db_user, actions.UseSignKey.name)
 
 
 async def get_available_gen_key_task(

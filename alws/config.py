@@ -131,6 +131,12 @@ class Settings(BaseSettings):
     # on dev/local environments.
     swagger_try_it_out_enabled: bool = False
 
+    # When False, the permission checks added for the node, errata, platform
+    # and build endpoints only log the requests they would deny, see
+    # alws.perms.enforcement. Meant for a short rollout period, so that the
+    # users relying on the former access can be found before it's cut off.
+    permissions_enforce: bool = True
+
     logging_level: Optional[str] = 'INFO'
 
     frontend_baseurl: Annotated[str, Field(validate_default=True)] = (

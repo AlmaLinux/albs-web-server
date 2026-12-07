@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from alws.auth import get_current_user
 from alws.crud import repository
 from alws.dependencies import get_async_db_key
+from alws.perms.dependencies import require_platform_admin
 from alws.schemas import repository_schema
 from alws.utils.exporter import fs_export_repository
 
@@ -38,7 +39,11 @@ async def get_repository(
     return None
 
 
-@router.post('/exports/', response_model=typing.List[str])
+@router.post(
+    '/exports/',
+    response_model=typing.List[str],
+    dependencies=[Depends(require_platform_admin)],
+)
 async def filesystem_export_repository(
     repository_ids: typing.List[int],
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),

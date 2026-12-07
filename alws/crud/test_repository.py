@@ -10,12 +10,14 @@ from alws.crud.teams import get_teams
 from alws.errors import DataNotFoundError, TestRepositoryError
 from alws.schemas import test_repository_schema
 from alws.perms.authorization import can_perform
+from alws.perms.enforcement import deny
 from alws.errors import (
     PermissionDenied,
 )
 from alws.perms import actions
 from alws.crud import user as user_crud
 from alws.perms.roles import (
+    SYSTEM_ROLES,
     Contributor,
     Observer,
 )
@@ -112,6 +114,92 @@ async def get_package_mapping(
         db_package = (await session.execute(query)).unique().scalars().first()
         return db_package
     return (await session.execute(generate_query())).unique().scalars().all()
+
+
+async def check_package_mapping_permission(
+    session: AsyncSession,
+    user: models.User,
+    repository_id: typing.Optional[int] = None,
+    package_id: typing.Optional[int] = None,
+):
+    """
+    Raises PermissionDenied unless the user can update the test repository
+    the package mapping belongs to. A missing repository or mapping is left
+    to the caller to report.
+    """
+    if user.is_superuser:
+        return
+    if repository_id is None:
+        db_package = await get_package_mapping(session, package_id=package_id)
+        if not db_package:
+            return
+        repository_id = db_package.test_repository_id
+    db_repo = await get_repositories(session, repository_id=repository_id)
+    if not db_repo:
+        return
+    db_user = await user_crud.get_user(session, user_id=user.id)
+    if not can_perform(db_repo, db_user, actions.UpdateTest.name):
+        deny(
+            "User does not have permissions to update this test repository",
+            check=f'test_repository:{actions.UpdateTest.name}',
+            user_id=user.id,
+        )
+
+
+def can_create_test_repository(team: models.Team, user: models.User) -> bool:
+    """
+    Tells if the user works in the team: its owner, or the holder of a team
+    role other than observer (contributor, manager, product maintainer,
+    signer). The team roles and the user roles must be loaded already.
+    """
+    if user.is_superuser or team.owner_id == user.id:
+        return True
+    excluded_role_names = {
+        get_team_role_name(team.name, role.name)
+        for role in (Observer, *SYSTEM_ROLES)
+    }
+    working_role_ids = {
+        role.id
+        for role in team.roles
+        if role.name not in excluded_role_names
+    }
+    return any(role.id in working_role_ids for role in user.roles)
+
+
+async def check_repository_create_permission(
+    session: AsyncSession,
+    user: models.User,
+    team_id: int,
+):
+    """
+    A test repository joins a team and its contributors get to update it,
+    so only someone who works in the team can create one for it, see
+    can_create_test_repository(). The team roles needn't allow test
+    actions yet: the first repository of a team adds them.
+    """
+    team = (
+        (
+            await session.execute(
+                select(models.Team)
+                .where(models.Team.id == team_id)
+                .options(selectinload(models.Team.roles))
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if team is None:
+        raise TestRepositoryError(f"Unknown team ID: {team_id}")
+    if user.is_superuser or team.owner_id == user.id:
+        return
+    db_user = await user_crud.get_user(session, user_id=user.id)
+    if not can_create_test_repository(team, db_user):
+        deny(
+            "User does not have permissions to add test repositories "
+            "to this team",
+            check='test_repository:create',
+            user_id=user.id,
+        )
 
 
 async def create_package_mapping(
