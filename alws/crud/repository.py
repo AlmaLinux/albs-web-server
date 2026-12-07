@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import typing
 
 import sqlalchemy
@@ -9,6 +11,9 @@ from alws import models
 from alws.config import settings
 from alws.schemas import remote_schema, repository_schema
 from alws.utils.pulp_client import PulpClient
+
+# How many repositories of a removed build are deleted from Pulp at once
+PULP_REMOVAL_CONCURRENCY = 5
 
 
 async def get_repositories(
@@ -297,9 +302,76 @@ async def sync_repo_from_remote(
     )
 
 
-async def remove_repos_from_pulp(repos: typing.List):
+async def remove_repos_from_pulp(
+    repos: typing.List[typing.Dict[str, str]],
+    concurrency: int = PULP_REMOVAL_CONCURRENCY,
+) -> int:
+    """
+    Ask Pulp to remove repositories and their distributions, sending
+    at most `concurrency` of them at a time.
+
+    Each repo is a dict with its 'name' and 'pulp_href'. Its distribution
+    is the one PulpClient.create_rpm_distro()/create_file_distro() made
+    for it: named "{name}-distro" and serving that repository.
+
+    Pulp deletes in tasks of its own, which aren't waited for: the
+    caller runs in a worker shared with other actors. A distribution is
+    removed only when it serves the repository, so it is checked and
+    sent for removal before the repository: Pulp sets the repository of
+    a distribution to NULL when it deletes the repository. The tasks
+    and the requests that failed are logged; returns how many
+    repositories couldn't be sent for removal.
+    """
     pulp_client = PulpClient(
         settings.pulp_host, settings.pulp_user, settings.pulp_password
     )
-    for repo in repos:
-        await pulp_client.delete_by_href(repo, wait_for_result=True)
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def remove_repo(repo: typing.Dict[str, str]) -> bool:
+        name, repo_href = repo['name'], repo['pulp_href']
+        if '/repositories/rpm/' in repo_href:
+            get_distros = pulp_client.get_rpm_distros
+        elif '/repositories/file/' in repo_href:
+            get_distros = pulp_client.get_file_distros
+        else:
+            get_distros = None
+        async with semaphore:
+            try:
+                hrefs = []
+                if get_distros:
+                    distros = await get_distros(
+                        include_fields=['pulp_href', 'repository'],
+                        name=f'{name}-distro',
+                    )
+                    for distro in distros:
+                        if distro.get('repository') == repo_href:
+                            hrefs.append(distro['pulp_href'])
+                            continue
+                        logging.warning(
+                            'Keep distribution %s (%s): it does not serve '
+                            'repository %s',
+                            f'{name}-distro',
+                            distro['pulp_href'],
+                            repo_href,
+                        )
+                # The repository goes last: once Pulp deletes it, it sets
+                # the repository of its distribution to NULL
+                hrefs.append(repo_href)
+                for href in hrefs:
+                    task = await pulp_client.delete_by_href(href)
+                    logging.info(
+                        'Pulp task %s removes %s',
+                        task.get('task'),
+                        href,
+                    )
+            except Exception:
+                logging.exception(
+                    'Cannot remove repository %s (%s) from Pulp',
+                    name,
+                    repo_href,
+                )
+                return False
+        return True
+
+    results = await asyncio.gather(*(remove_repo(repo) for repo in repos))
+    return results.count(False)

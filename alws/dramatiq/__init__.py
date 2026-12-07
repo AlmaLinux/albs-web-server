@@ -36,6 +36,7 @@ event_loop = asyncio.get_event_loop()
 # Tasks import started from here
 from alws.dramatiq.build import (
     build_done,
+    remove_build_pulp_repos,
     sources_build_done,
     start_build,
 )

@@ -1,11 +1,29 @@
+import logging
+
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
+from sqlalchemy.sql.expression import func
 
+from alws import models
 from alws.constants import BuildTaskStatus
 from alws.crud.build import BUILDS_PER_PAGE
-from alws.models import Build, BuildTask, BuildTaskArtifact, BuildTaskRef
+from alws.dramatiq import remove_build_pulp_repos
+from alws.models import (
+    BinaryRpm,
+    Build,
+    BuildRepo,
+    BuildTask,
+    BuildTaskArtifact,
+    BuildTaskRef,
+    BuildTaskRpmModuleMapping,
+    Repository,
+    RpmModule,
+    SourceRpm,
+)
 from alws.utils.modularity import IndexWrapper
+from alws.utils.pulp_client import PulpClient
 from tests.constants import ADMIN_USER_ID, CUSTOM_USER_ID
 from tests.mock_classes import BaseAsyncTestCase
 
@@ -385,19 +403,228 @@ class TestBuildsEndpoints(BaseAsyncTestCase):
         message = "total_builds is smaller than the builds already listed"
         assert pages[0]["total_builds"] >= len(first) + len(second), message
 
-    # @pytest.mark.skip(reason="Checking the reason for freezing tests")
     async def test_build_delete(
         self,
+        async_session: AsyncSession,
         create_errata,
         build_done,
         build_for_release,
-        delete_by_href,
+        pulp_removal_calls,
     ):
+        build_id = build_for_release.id
+        before = await _build_rows(async_session, build_id)
+        assert before["build_artifacts"], "The build has no artifacts"
+        await async_session.close()
         response = await self.make_request(
             "delete",
-            f"/api/v1/builds/{build_for_release.id}/remove",
+            f"/api/v1/builds/{build_id}/remove",
         )
         assert response.status_code == self.status_codes.HTTP_204_NO_CONTENT
+        await _assert_build_removed(async_session, build_id, before)
+        sent, deleted = pulp_removal_calls
+        message = "Pulp was called while handling the request"
+        assert not deleted, message
+        assert sent == [before["pulp_repos"]]
+
+    async def test_modular_build_delete(
+        self,
+        async_session: AsyncSession,
+        base_platform,
+        base_product,
+        modular_build: Build,
+        modular_build_done,
+        pulp_removal_calls,
+    ):
+        build_id = modular_build.id
+        before = await _build_rows(async_session, build_id)
+        assert before["rpm_module_ids"], "The build has no modules"
+        await async_session.close()
+        response = await self.make_request(
+            "delete",
+            f"/api/v1/builds/{build_id}/remove",
+        )
+        message = f"Cannot delete modular build:\n{response.text}"
+        assert (
+            response.status_code == self.status_codes.HTTP_204_NO_CONTENT
+        ), message
+        await _assert_build_removed(async_session, build_id, before)
+        sent, deleted = pulp_removal_calls
+        assert not deleted
+        assert sent == [before["pulp_repos"]]
+
+    async def test_build_delete_queue_failure(
+        self,
+        async_session: AsyncSession,
+        monkeypatch,
+        caplog,
+        regular_build: Build,
+        start_build,
+    ):
+        def send(repos):
+            raise ConnectionError("RabbitMQ is down")
+
+        monkeypatch.setattr(remove_build_pulp_repos, "send", send)
+        build_id = regular_build.id
+        before = await _build_rows(async_session, build_id)
+        assert before["pulp_repos"], "The build has no repositories"
+        await async_session.close()
+        with caplog.at_level(logging.ERROR):
+            response = await self.make_request(
+                "delete",
+                f"/api/v1/builds/{build_id}/remove",
+            )
+        # The build is deleted already, its repositories are logged
+        assert response.status_code == self.status_codes.HTTP_204_NO_CONTENT
+        await _assert_build_removed(async_session, build_id, before)
+        message = next(
+            record.getMessage()
+            for record in caplog.records
+            if "cannot be queued" in record.getMessage()
+        )
+        for repo in before["pulp_repos"]:
+            assert repo["pulp_href"] in message
+
+    async def test_build_delete_still_referenced(
+        self,
+        monkeypatch,
+        regular_build: Build,
+        pulp_removal_calls,
+    ):
+        async def remove_build_data(*args, **kwargs):
+            raise IntegrityError("DELETE", {}, Exception("still referenced"))
+
+        monkeypatch.setattr(
+            "alws.crud.build.remove_build_data",
+            remove_build_data,
+        )
+        response = await self.make_request(
+            "delete",
+            f"/api/v1/builds/{regular_build.id}/remove",
+        )
+        assert response.status_code == self.status_codes.HTTP_409_CONFLICT
+        assert "still referenced" in response.json()["detail"]
+        sent, _ = pulp_removal_calls
+        assert not sent
+
+
+@pytest.fixture
+def pulp_removal_calls(monkeypatch):
+    """
+    Record the repositories sent to the Pulp removal actor and any
+    deletion in Pulp made while the request is handled
+    """
+    sent = []
+    deleted = []
+
+    def send(repos):
+        sent.append(repos)
+
+    async def delete_by_href(self, href, wait_for_result=False):
+        deleted.append(href)
+
+    monkeypatch.setattr(remove_build_pulp_repos, "send", send)
+    monkeypatch.setattr(PulpClient, "delete_by_href", delete_by_href)
+    return sent, deleted
+
+
+async def _build_rows(session: AsyncSession, build_id: int) -> dict:
+    task_ids = (
+        (
+            await session.execute(
+                select(BuildTask.id).where(BuildTask.build_id == build_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    repos = (
+        await session.execute(
+            select(Repository.id, Repository.name, Repository.pulp_href)
+            .join(BuildRepo, BuildRepo.c.repository_id == Repository.id)
+            .where(BuildRepo.c.build_id == build_id)
+        )
+    ).all()
+    return {
+        "task_ids": task_ids,
+        "ref_ids": (
+            (
+                await session.execute(
+                    select(BuildTask.ref_id).where(BuildTask.id.in_(task_ids))
+                )
+            )
+            .scalars()
+            .all()
+        ),
+        "build_artifacts": (
+            (
+                await session.execute(
+                    select(BuildTaskArtifact.id).where(
+                        BuildTaskArtifact.build_task_id.in_(task_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        ),
+        "rpm_module_ids": (
+            (
+                await session.execute(
+                    select(BuildTaskRpmModuleMapping.c.rpm_module_id).where(
+                        BuildTaskRpmModuleMapping.c.build_task_id.in_(task_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        ),
+        "repo_ids": [repo.id for repo in repos],
+        "pulp_repos": [
+            {"name": repo.name, "pulp_href": repo.pulp_href} for repo in repos
+        ],
+    }
+
+
+async def _assert_build_removed(
+    session: AsyncSession,
+    build_id: int,
+    before: dict,
+):
+    async def count(model, *where):
+        return (
+            await session.execute(
+                select(func.count()).select_from(model).where(*where)
+            )
+        ).scalar()
+
+    left = {
+        "builds": await count(Build, Build.id == build_id),
+        "build_tasks": await count(BuildTask, BuildTask.build_id == build_id),
+        "build_task_refs": await count(
+            BuildTaskRef, BuildTaskRef.id.in_(before["ref_ids"])
+        ),
+        "build_artifacts": await count(
+            BuildTaskArtifact,
+            BuildTaskArtifact.id.in_(before["build_artifacts"]),
+        ),
+        "build_tasks_rpm_modules_mapping": await count(
+            BuildTaskRpmModuleMapping,
+            BuildTaskRpmModuleMapping.c.build_task_id.in_(before["task_ids"]),
+        ),
+        "rpm_module": await count(
+            RpmModule, RpmModule.id.in_(before["rpm_module_ids"])
+        ),
+        "build_repo": await count(BuildRepo, BuildRepo.c.build_id == build_id),
+        "repositories": await count(
+            Repository, Repository.id.in_(before["repo_ids"])
+        ),
+        "test_tasks": await count(
+            models.TestTask,
+            models.TestTask.build_task_id.in_(before["task_ids"]),
+        ),
+        "binary_rpms": await count(BinaryRpm, BinaryRpm.build_id == build_id),
+        "source_rpms": await count(SourceRpm, SourceRpm.build_id == build_id),
+    }
+    assert not any(left.values()), f"Rows of the build are left: {left}"
 
 
 @pytest.mark.usefixtures(
