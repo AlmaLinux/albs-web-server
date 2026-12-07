@@ -2,15 +2,16 @@ import typing
 
 from fastapi import APIRouter, Depends
 
-from alws.auth import get_current_user
 from alws.crud import repo_exporter
+from alws.perms.dependencies import require_platform_admin
 from alws.schemas.exporter_schema import FileSystemExporter
 
 
+# An exporter makes Pulp write repositories to a path given by the caller
 router = APIRouter(
     prefix='/exporters',
     tags=['exporters', 'fs_exporters', 'filesystem_exporters'],
-    dependencies=[Depends(get_current_user)]
+    dependencies=[Depends(require_platform_admin)]
 )
 
 

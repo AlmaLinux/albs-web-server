@@ -7,17 +7,18 @@ from fastapi_sqla import AsyncSessionDependency
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import dramatiq
-from alws.auth import get_current_user
 from alws.config import settings
 from alws.constants import BuildTaskRefType, BuildTaskStatus
 from alws.crud import build_node
 from alws.dependencies import get_async_db_key
+from alws.perms.dependencies import require_service
 from alws.schemas import build_node_schema
 
+# Only build nodes take build tasks and report their results
 router = APIRouter(
     prefix="/build_node",
     tags=["builds"],
-    dependencies=[Depends(get_current_user)],
+    dependencies=[Depends(require_service)],
 )
 
 

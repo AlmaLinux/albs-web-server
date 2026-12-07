@@ -15,7 +15,8 @@ from alws import models
 from alws.dramatiq import remove_build_pulp_repos, start_build
 from alws.errors import BuildError, DataNotFoundError, PermissionDenied
 from alws.perms import actions
-from alws.perms.authorization import can_perform
+from alws.perms.authorization import can_perform, has_team_action
+from alws.perms.enforcement import deny
 from alws.schemas import build_schema
 from alws.utils.pulp_utils import get_rpm_package_hrefs
 
@@ -524,6 +525,60 @@ async def remove_build_data(
         )
     await db.execute(delete(models.Build).where(models.Build.id == build_id))
     return pulp_repos
+
+
+async def check_build_permission(
+    db: AsyncSession,
+    build_id: int,
+    user: models.User,
+    action: actions.Action,
+):
+    """
+    Raises PermissionDenied unless the user can perform the action on
+    the build: its owner, a member of its team whose role allows the action
+    or a superuser. A missing build is left to the caller to report.
+    """
+    if user.is_superuser:
+        return
+    build = (
+        (
+            await db.execute(
+                select(models.Build)
+                .where(models.Build.id == build_id)
+                .options(
+                    selectinload(models.Build.team).selectinload(
+                        models.Team.roles
+                    ),
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if build is None or build.owner_id == user.id:
+        return
+    db_user = (
+        (
+            await db.execute(
+                select(models.User)
+                .where(models.User.id == user.id)
+                .options(
+                    selectinload(models.User.roles).selectinload(
+                        models.UserRole.actions
+                    ),
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if not has_team_action(build.team, db_user, action.name):
+        deny(
+            f'User does not have permissions to perform "{action.name}" '
+            f'on build {build_id}',
+            check=f'build:{action.name}',
+            user_id=user.id,
+        )
 
 
 async def remove_build_job(db: AsyncSession, build_id: int):

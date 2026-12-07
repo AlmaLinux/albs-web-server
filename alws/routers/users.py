@@ -18,12 +18,28 @@ from alws.crud import user as user_crud
 from alws.dependencies import get_async_db_key
 from alws.errors import PermissionDenied, UserError
 from alws.models import User
+from alws.perms.enforcement import deny
 from alws.schemas import role_schema, user_schema
 
 router = APIRouter(
     prefix='/users',
     tags=['users'],
 )
+
+
+async def _check_memberships_access(
+    db: AsyncSession,
+    current_user: User,
+    user_id: int,
+):
+    if not await user_crud.can_view_user_memberships(
+        db, current_user, user_id
+    ):
+        deny(
+            'User has no permissions to see roles and teams of this user',
+            check='user:view_memberships',
+            user_id=current_user.id,
+        )
 
 
 @router.get(
@@ -89,8 +105,9 @@ async def remove_user(
 async def get_user_roles(
     user_id: int,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
-    _=Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
 ):
+    await _check_memberships_access(db, current_user, user_id)
     return await user_crud.get_user_roles(db, user_id)
 
 
@@ -140,6 +157,7 @@ async def remove_roles(
 async def get_user_teams(
     user_id: int,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
-    _=Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
 ):
+    await _check_memberships_access(db, current_user, user_id)
     return await user_crud.get_user_teams(db, user_id)

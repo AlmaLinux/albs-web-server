@@ -13,6 +13,7 @@ from alws.auth import get_current_user
 from alws.crud import sign_key
 from alws.dependencies import get_async_db_key
 from alws.errors import PlatformMissingError, SignKeyAlreadyExistsError
+from alws.perms.dependencies import require_platform_admin
 from alws.schemas import sign_schema
 
 router = APIRouter(
@@ -38,6 +39,7 @@ async def get_sign_keys(
     '/new/',
     response_model=sign_schema.SignKey,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_platform_admin)],
 )
 async def create_sign_key(
     payload: sign_schema.SignKeyCreate,
@@ -54,7 +56,11 @@ async def create_sign_key(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
 
 
-@router.put('/{sign_key_id}/', response_model=sign_schema.SignKey)
+@router.put(
+    '/{sign_key_id}/',
+    response_model=sign_schema.SignKey,
+    dependencies=[Depends(require_platform_admin)],
+)
 async def modify_sign_key(
     sign_key_id: int,
     payload: sign_schema.SignKeyUpdate,

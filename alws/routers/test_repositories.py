@@ -62,6 +62,9 @@ async def create_repository(
     user: models.User = Depends(get_current_user),
 ):
     try:
+        await test_repository.check_repository_create_permission(
+            session, user, payload.team_id
+        )
         db_repo = await test_repository.create_repository(session, payload, user.id)
     except TestRepositoryError as exc:
         raise HTTPException(
@@ -131,7 +134,11 @@ async def create_package_mapping(
     session: AsyncSession = Depends(
         AsyncSessionDependency(key=get_async_db_key())
     ),
+    user: models.User = Depends(get_current_user),
 ):
+    await test_repository.check_package_mapping_permission(
+        session, user, repository_id=repository_id
+    )
     try:
         await test_repository.create_package_mapping(
             session,
@@ -155,7 +162,11 @@ async def bulk_create_package_mapping(
     session: AsyncSession = Depends(
         AsyncSessionDependency(key=get_async_db_key())
     ),
+    user: models.User = Depends(get_current_user),
 ):
+    await test_repository.check_package_mapping_permission(
+        session, user, repository_id=repository_id
+    )
     try:
         await test_repository.bulk_create_package_mapping(
             session=session,
@@ -178,7 +189,11 @@ async def remove_package_mapping(
     session: AsyncSession = Depends(
         AsyncSessionDependency(key=get_async_db_key())
     ),
+    user: models.User = Depends(get_current_user),
 ):
+    await test_repository.check_package_mapping_permission(
+        session, user, package_id=package_id
+    )
     try:
         await test_repository.delete_package_mapping(session, package_id)
     except DataNotFoundError as exc:
@@ -198,7 +213,11 @@ async def bulk_delete_package_mapping(
     session: AsyncSession = Depends(
         AsyncSessionDependency(key=get_async_db_key())
     ),
+    user: models.User = Depends(get_current_user),
 ):
+    await test_repository.check_package_mapping_permission(
+        session, user, repository_id=repository_id
+    )
     await test_repository.bulk_delete_package_mapping(
         session=session,
         package_ids=package_ids,

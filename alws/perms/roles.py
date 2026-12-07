@@ -10,6 +10,10 @@ __all__ = [
     'Observer',
     'ProductMaintainer',
     'Signer',
+    'ErrataAdmin',
+    'PlatformAdmin',
+    'Service',
+    'SYSTEM_ROLES',
     'RolesList',
 ]
 
@@ -110,10 +114,34 @@ Signer = Role(
     ],
 )
 
+# The roles below carry system-wide actions and take effect only in the
+# default team. Their names must not end with the name of another role:
+# fix_roles_actions() matches a team role to its definition by suffix.
+ErrataAdmin = Role(
+    name='errata_admin',
+    actions=[actions.ManageErrata.name],
+)
+
+PlatformAdmin = Role(
+    name='platform_admin',
+    actions=[actions.ManagePlatforms.name],
+)
+
+Service = Role(
+    name='service',
+    actions=[actions.ActAsService.name],
+)
+
+# Only superusers can assign these, see alws.crud.user.can_edit_teams_roles
+SYSTEM_ROLES = [ErrataAdmin, PlatformAdmin, Service]
+
 RolesList = [
     Contributor,
     Observer,
     Manager,
     ProductMaintainer,
     Signer,
+    ErrataAdmin,
+    PlatformAdmin,
+    Service,
 ]

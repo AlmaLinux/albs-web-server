@@ -88,7 +88,11 @@ async def remove_members(
 async def create_team(
     payload: team_schema.TeamCreate,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(get_current_user),
 ):
+    # Only a superuser creates a team on behalf of someone else
+    if not user.is_superuser:
+        payload.user_id = user.id
     try:
         db_team = await teams.create_team(db, payload)
     except TeamError as exc:

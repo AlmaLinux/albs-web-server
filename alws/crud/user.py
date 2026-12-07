@@ -10,6 +10,7 @@ from alws import models
 from alws.errors import PermissionDenied, UserError
 from alws.perms import actions
 from alws.perms.authorization import can_perform
+from alws.perms.roles import SYSTEM_ROLES
 from alws.schemas import user_schema
 
 
@@ -311,17 +312,24 @@ async def can_edit_teams_roles(
     db: AsyncSession, roles_ids: typing.List[int], user_id: int, target_user_id: int,
 ):
     user = await get_user(db, user_id)
-    teams_ids = (
-        (
-            await db.execute(
-                select(models.TeamRoleMapping.c.team_id)
-                .where(models.TeamRoleMapping.c.role_id.in_(roles_ids))
-                .distinct(models.TeamRoleMapping.c.team_id)
-            )
+    team_role_rows = (
+        await db.execute(
+            select(
+                models.TeamRoleMapping.c.team_id,
+                models.TeamRoleMapping.c.role_id,
+            ).where(models.TeamRoleMapping.c.role_id.in_(roles_ids))
         )
-        .scalars()
-        .all()
-    )
+    ).all()
+    # The permission checks below go team by team: a role that belongs to
+    # no team, or an id that names no role, would pass them unchecked
+    if not user.is_superuser and set(roles_ids) - {
+        row.role_id for row in team_role_rows
+    }:
+        raise PermissionDenied(
+            'Only a superuser can assign or remove roles '
+            'that belong to no team'
+        )
+    teams_ids = sorted({row.team_id for row in team_role_rows})
     for team_id in teams_ids:
         team = (
             (
@@ -342,6 +350,20 @@ async def can_edit_teams_roles(
 
         if not can_perform(team, user, actions.AssignTeamRole.name):
             return False
+
+        # A team manager may hand out the team roles, but the system-wide
+        # ones grant signing with any key, managing errata and platforms,
+        # so only a superuser can assign them
+        system_role_names = {
+            f'{team.name}_{role.name}' for role in SYSTEM_ROLES
+        }
+        if not user.is_superuser and any(
+            role.id in roles_ids and role.name in system_role_names
+            for role in team.roles
+        ):
+            raise PermissionDenied(
+                'Only a superuser can assign or remove system-wide roles'
+            )
 
         if team.owner.id == target_user_id:
             raise PermissionDenied(
@@ -412,3 +434,48 @@ async def get_user_teams(db: AsyncSession, user_id: int):
     )
     response = [{'id': team.id, 'name': team.name} for team in user.teams]
     return response
+
+
+async def get_related_team_ids(
+    db: AsyncSession,
+    user_id: int,
+) -> typing.Set[int]:
+    """
+    Ids of the teams the user is tied to: a member, the owner,
+    or the holder of one of the team roles.
+    """
+    queries = (
+        select(models.TeamUserMapping.c.team_id).where(
+            models.TeamUserMapping.c.user_id == user_id
+        ),
+        select(models.Team.id).where(models.Team.owner_id == user_id),
+        select(models.TeamRoleMapping.c.team_id)
+        .join(
+            models.UserRoleMapping,
+            models.UserRoleMapping.c.role_id
+            == models.TeamRoleMapping.c.role_id,
+        )
+        .where(models.UserRoleMapping.c.user_id == user_id),
+    )
+    team_ids = set()
+    for query in queries:
+        team_ids.update((await db.execute(query)).scalars().all())
+    return team_ids
+
+
+async def can_view_user_memberships(
+    db: AsyncSession,
+    viewer: models.User,
+    target_user_id: int,
+) -> bool:
+    """
+    Roles and teams of a user are shown to the user, to superusers,
+    and to those who share a team with the user, so that team managers
+    can see whom they give roles to.
+    """
+    if viewer.is_superuser or viewer.id == target_user_id:
+        return True
+    viewer_teams = await get_related_team_ids(db, viewer.id)
+    if not viewer_teams:
+        return False
+    return bool(viewer_teams & await get_related_team_ids(db, target_user_id))
