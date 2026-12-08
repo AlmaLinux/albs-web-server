@@ -190,6 +190,14 @@ CHECKED_IN_HANDLER = {
     ),
 }
 
+# Routes that change state without a logged-in user, and why that's fine
+ANONYMOUS_ROUTES = {
+    ('POST', '/api/v1/auth/session/logout/'): (
+        'clears the session cookie, even an expired one; needs the CSRF '
+        'header'
+    ),
+}
+
 # Websockets get no dependencies from routers: the handler checks
 WEBSOCKETS_CHECKED_IN_HANDLER = {
     '/api/v1/sign-tasks/sign_task_queue/': 'is_service_websocket',
@@ -223,6 +231,7 @@ def test_mutating_routes_require_authentication():
         f'{method} {route.path}'
         for method, route in _mutating_routes()
         if not _dependency_calls(route.dependant) & AUTH_DEPENDENCIES
+        and (method, route.path) not in ANONYMOUS_ROUTES
     ]
     assert not anonymous, f'Routes open to anonymous callers: {anonymous}'
 
@@ -233,6 +242,8 @@ def test_mutating_routes_check_permissions():
         if _dependency_calls(route.dependant) & PERMISSION_DEPENDENCIES:
             continue
         if (method, route.path) in CHECKED_IN_HANDLER:
+            continue
+        if (method, route.path) in ANONYMOUS_ROUTES:
             continue
         unchecked.append(f'{method} {route.path}')
     assert not unchecked, (

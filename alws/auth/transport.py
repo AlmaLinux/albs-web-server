@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import urljoin, urlparse
 
 from fastapi import Request, Response, status
@@ -18,11 +18,23 @@ from fastapi_users.schemas import model_dump
 from alws.config import settings
 
 __all__ = [
+    'CSRF_HEADER',
+    'CSRF_HEADER_VALUE',
+    'SESSION_COOKIE_NAME',
     'get_bearer_transport',
     'get_cookie_transport',
-    'get_jwt_transport',
     'get_optional_jwt_transport',
+    'get_session_token',
+    'get_session_transport',
+    'has_csrf_header',
 ]
+
+SESSION_COOKIE_NAME = 'albs_session'
+# Another site, even a sibling subdomain SameSite doesn't stop, can make a
+# browser send the session cookie, but cannot add a custom header to the
+# request without a CORS preflight the API refuses
+CSRF_HEADER = 'X-Requested-With'
+CSRF_HEADER_VALUE = 'XMLHttpRequest'
 
 
 class JWTBearer(HTTPBearer):
@@ -76,39 +88,88 @@ class JWTransport(Transport):
         return {}
 
 
+def has_csrf_header(request: Request) -> bool:
+    return request.headers.get(CSRF_HEADER) == CSRF_HEADER_VALUE
+
+
+def get_session_token(request: Request) -> Optional[str]:
+    """
+    The token of the session cookie, if the request carries the CSRF header:
+    without it the cookie is ignored, as if the request came from another
+    site. That goes for reads too, as some of them change state (handing
+    out test tasks), and the frontend sends the header with every request.
+    """
+    if not has_csrf_header(request):
+        return None
+    return request.cookies.get(SESSION_COOKIE_NAME) or None
+
+
+class SessionCookie:
+    """Reads the token from the session cookie, see get_session_token"""
+
+    async def __call__(self, request: Request) -> Optional[str]:
+        return get_session_token(request)
+
+
+class SessionCookieTransport(CookieTransport):
+    """
+    The frontend session: an HttpOnly cookie scripts on the page can't read,
+    sent only along with requests the frontend itself makes to the API.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.scheme = SessionCookie()
+
+
 class RedirectCookieTransport(CookieTransport):
     async def get_login_response(self, token: str) -> Response:
-        redirect_url = urljoin(
-            settings.frontend_baseurl, 'auth/login/finished'
-        )
+        redirect_url = urljoin(settings.frontend_baseurl, 'auth/login/finished')
         response = await super().get_login_response(token)
+        get_session_transport()._set_login_cookie(response, token)
         response.status_code = status.HTTP_302_FOUND
         response.headers['Location'] = redirect_url
         return response
 
 
+def _cookie_secure() -> bool:
+    return urlparse(settings.frontend_baseurl).scheme != 'http'
+
+
+_session_transport = None
+
+
+def get_session_transport() -> SessionCookieTransport:
+    global _session_transport
+    if _session_transport is None:
+        _session_transport = SessionCookieTransport(
+            cookie_name=SESSION_COOKIE_NAME,
+            # the token itself expires in a day
+            cookie_max_age=86400,
+            cookie_path='/api/v1',
+            cookie_secure=_cookie_secure(),
+            cookie_httponly=True,
+            cookie_samesite='strict',
+        )
+    return _session_transport
+
+
 def get_cookie_transport(
-    # The cookie only carries the token from the OAuth callback to the
-    # frontend page that reads it right away, so it needn't outlive that.
-    # It stays readable from JS (httponly off) because that page reads it.
+    # Frontend versions still cached in browsers read the token from this
+    # cookie after the OAuth login and keep it in local storage. Current
+    # ones use the HttpOnly session cookie and just drop this one, which
+    # can go once no old version is around. It's readable from JS
+    # (httponly off) for the old versions, and lives only long enough
+    # for them to read it.
     cookie_max_age: int = 300,
     cookie_name: str = 'albs',
 ):
-    cookie_secure = True
-    parsed_url = urlparse(settings.frontend_baseurl)
-    if parsed_url.scheme == 'http':
-        cookie_secure = False
-
     return RedirectCookieTransport(
         cookie_max_age=cookie_max_age,
         cookie_name=cookie_name,
-        cookie_secure=cookie_secure,
+        cookie_secure=_cookie_secure(),
         cookie_httponly=False,
     )
-
-
-def get_jwt_transport() -> JWTransport:
-    return JWTransport()
 
 
 def get_optional_jwt_transport() -> JWTransport:
