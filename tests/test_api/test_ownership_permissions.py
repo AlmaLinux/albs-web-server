@@ -1,3 +1,5 @@
+import time
+
 import httpx
 import pytest
 from sqlalchemy import delete, select
@@ -6,7 +8,12 @@ from sqlalchemy.orm import selectinload
 
 from alws import models
 from alws.app import app
-from alws.auth import AuthRoutes, _OptionalAuthRoutes
+from alws.auth import AuthRoutes
+from alws.auth.transport import (
+    CSRF_HEADER,
+    CSRF_HEADER_VALUE,
+    SESSION_COOKIE_NAME,
+)
 from alws.auth.backend import CookieBackend
 from alws.constants import ReleaseStatus
 from alws.crud.teams import create_team, get_team_role_name
@@ -356,7 +363,7 @@ class TestTestRepositoryCreate(BaseAsyncTestCase):
 
 class TestLoginCookie(BaseAsyncTestCase):
     """
-    The 'albs' cookie only hands the token to the frontend after an OAuth
+    The 'albs' cookie only hands the token to old frontends after an OAuth
     login: requests a browser sends with it on its own authenticate nobody.
     """
 
@@ -371,15 +378,109 @@ class TestLoginCookie(BaseAsyncTestCase):
             transport=httpx.ASGITransport(app=app),
             base_url='http://localhost:8080',
             cookies={'albs': self.token},
+            headers={CSRF_HEADER: CSRF_HEADER_VALUE},
         ) as client:
             response = await client.post(
                 '/api/v1/teams/create/',
                 json={'team_name': 'perm-cookie-team', 'user_id': 2},
             )
-        assert response.status_code in (401, 403), response.text
+        assert response.status_code == 401, response.text
 
-    def test_optional_user_ignores_cookie(self):
-        assert CookieBackend not in _OptionalAuthRoutes.authenticator.backends
+
+class TestSessionCookie(BaseAsyncTestCase):
+    """
+    The frontend session lives in an HttpOnly cookie that scripts on the
+    page can't read. Requests that change state need the CSRF header along
+    with it, so another site can't make the browser send them.
+    """
+
+    user_id = CUSTOM_USER_ID
+
+    def session_client(self, **kwargs) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url='http://localhost:8080',
+            cookies={SESSION_COOKIE_NAME: self.token},
+            **kwargs,
+        )
+
+    async def test_oauth_login_sets_the_session_cookie(self):
+        response = await CookieBackend.transport.get_login_response(self.token)
+        assert response.status_code == 302
+        cookies = {
+            header.split('=', 1)[0]: header.lower()
+            for header in response.headers.getlist('set-cookie')
+        }
+        session = cookies[SESSION_COOKIE_NAME]
+        assert 'httponly' in session
+        assert 'samesite=strict' in session
+        assert 'path=/api/v1' in session
+        # the handoff cookie old frontends read stays short-lived
+        assert 'max-age=300' in cookies['albs']
+
+    async def test_session_needs_the_csrf_header(self):
+        async with self.session_client() as client:
+            response = await client.get('/api/v1/auth/session/')
+        # some reads change state too: the cookie alone authenticates nobody
+        assert response.status_code == 401, response.text
+
+        async with self.session_client(
+            headers={CSRF_HEADER: CSRF_HEADER_VALUE}
+        ) as client:
+            response = await client.get('/api/v1/auth/session/')
+        assert response.is_success, response.text
+        session = response.json()
+        assert session['user_id'] == CUSTOM_USER_ID
+        assert session['expires_at'] > time.time()
+
+    async def test_stale_header_token_beside_the_session(self):
+        async with self.session_client(
+            headers={
+                CSRF_HEADER: CSRF_HEADER_VALUE,
+                'Authorization': 'Bearer stale.token.value',
+            }
+        ) as client:
+            response = await client.get('/api/v1/auth/session/')
+        assert response.is_success, response.text
+        assert response.json()['expires_at'] > time.time()
+
+    async def test_writes_need_the_csrf_header(
+        self, async_session: AsyncSession
+    ):
+        payload = {'team_name': 'perm-session-team', 'user_id': 2}
+        async with self.session_client() as client:
+            response = await client.post('/api/v1/teams/create/', json=payload)
+        assert response.status_code == 401, response.text
+
+        async with self.session_client(
+            headers={CSRF_HEADER: CSRF_HEADER_VALUE}
+        ) as client:
+            response = await client.post('/api/v1/teams/create/', json=payload)
+        assert response.is_success, response.text
+
+    async def test_no_credentials(self):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url='http://localhost:8080',
+        ) as client:
+            response = await client.get('/api/v1/auth/session/')
+        assert response.status_code == 401, response.text
+
+    async def test_logout_clears_the_cookie(self):
+        async with self.session_client() as client:
+            response = await client.post('/api/v1/auth/session/logout/')
+            assert response.status_code == 403, response.text
+            response = await client.post(
+                '/api/v1/auth/session/logout/',
+                headers={CSRF_HEADER: CSRF_HEADER_VALUE},
+            )
+        assert response.status_code == 204, response.text
+        cleared = [
+            header.lower()
+            for header in response.headers.get_list('set-cookie')
+            if header.startswith(f'{SESSION_COOKIE_NAME}=')
+        ]
+        assert cleared and 'max-age=0' in cleared[0]
 
 
 class TestAssociateNeedsVerification(BaseAsyncTestCase):

@@ -9,6 +9,7 @@ __all__ = [
     'releases',
     'repositories',
     'roles',
+    'session',
     'sign_key',
     'sign_task',
     'teams',
