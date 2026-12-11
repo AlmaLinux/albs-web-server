@@ -1,3 +1,4 @@
+import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -306,6 +307,94 @@ class TestGetAvailableSignTask:
         await async_session.refresh(sign_task)
         assert sign_task.status == SignStatus.FAILED
         assert missing.name in sign_task.error_message
+
+    async def test_task_with_package_file_missing_in_pulp_fails(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        monkeypatch,
+    ):
+        """
+        A package whose file is gone from Pulp fails its task instead of
+        keeping the task, and every task after it, from being handed out.
+        """
+        sign_key = multi_platform_sign_task["sign_key"]
+        sign_task = multi_platform_sign_task["sign_task"]
+        artifacts = multi_platform_sign_task["artifacts"]
+        for artifact in artifacts:
+            artifact.href = (
+                f"/pulp/api/v3/content/rpm/packages/{uuid.uuid4()}/"
+            )
+        await async_session.commit()
+        missing = artifacts[0]
+
+        def get_rpm_packages_by_ids(pkg_ids, pkg_fields):
+            packages = {}
+            for artifact in artifacts:
+                content_artifact = SimpleNamespace(
+                    artifact=None
+                    if artifact is missing
+                    else SimpleNamespace(sha256=f"{artifact.id:064x}")
+                )
+                packages[artifact.href] = SimpleNamespace(
+                    pulp_href=artifact.href,
+                    name="test-package",
+                    epoch="0",
+                    version="1.0",
+                    release="1",
+                    arch="x86_64",
+                    rpm_sourcerpm=None,
+                    content=SimpleNamespace(
+                        core_contentartifact=[content_artifact]
+                    ),
+                )
+            return packages
+
+        monkeypatch.setattr(
+            "alws.utils.rpm_package.get_rpm_packages_by_ids",
+            get_rpm_packages_by_ids,
+        )
+
+        payload = await get_available_sign_task(
+            async_session, [sign_key.keyid]
+        )
+
+        assert payload == {}
+        await async_session.refresh(sign_task)
+        assert sign_task.status == SignStatus.FAILED
+        assert missing.name in sign_task.error_message
+
+    async def test_task_without_build_repository_fails(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        pulp_checksums,
+    ):
+        sign_key = multi_platform_sign_task["sign_key"]
+        sign_task = multi_platform_sign_task["sign_task"]
+        build = multi_platform_sign_task["build"]
+        await async_session.execute(
+            delete(models.BuildRepo).where(
+                models.BuildRepo.c.build_id == build.id,
+                models.BuildRepo.c.repository_id.in_(
+                    select(models.Repository.id).where(
+                        models.Repository.arch == "x86_64"
+                    )
+                ),
+            )
+        )
+        await async_session.commit()
+        await async_session.refresh(build, ["repos"])
+
+        payload = await get_available_sign_task(
+            async_session, [sign_key.keyid]
+        )
+
+        assert payload == {}
+        await async_session.refresh(sign_task)
+        assert sign_task.status == SignStatus.FAILED
+        binary = multi_platform_sign_task["artifacts"][1]
+        assert binary.name in sign_task.error_message
 
 
 def _signed_packages(artifacts, fingerprint):

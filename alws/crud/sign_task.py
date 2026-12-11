@@ -41,7 +41,8 @@ def _get_artifacts_sha256(
 ) -> typing.Dict[int, typing.Optional[str]]:
     """
     Returns the sha256 checksum of every artifact, by artifact id,
-    or None for an artifact whose package is not found in Pulp.
+    or None for an artifact whose package or package file is not found
+    in Pulp.
 
     The checksum is looked up in Pulp by the artifact's current href.
     The checksum recorded in the artifact meta when the build finished
@@ -292,6 +293,24 @@ async def get_available_gen_key_task(
     return gen_key_task
 
 
+async def _fail_sign_task(
+    db: AsyncSession,
+    sign_task_id: int,
+    error_message: str,
+):
+    """
+    Fails a sign task that cannot be handed out, so that it does not
+    keep the tasks after it from being handed out.
+    """
+    logging.error("Sign task %s: %s", sign_task_id, error_message)
+    await db.execute(
+        update(models.SignTask)
+        .where(models.SignTask.id == sign_task_id)
+        .values(status=SignStatus.FAILED, error_message=error_message)
+    )
+    await db.flush()
+
+
 async def get_available_sign_task(
     db: AsyncSession,
     key_ids: typing.List[str],
@@ -362,23 +381,12 @@ async def get_available_sign_task(
     if no_checksum:
         # the sign node checks every downloaded package against its
         # checksum, a package without one cannot be signed
-        logging.error(
-            "Sign task %s: no sha256 checksum for %s",
+        await _fail_sign_task(
+            db,
             sign_task.id,
-            ", ".join(no_checksum),
+            "Cannot find the sha256 checksum of the packages: "
+            + ", ".join(no_checksum),
         )
-        await db.execute(
-            update(models.SignTask)
-            .where(models.SignTask.id == sign_task.id)
-            .values(
-                status=SignStatus.FAILED,
-                error_message=(
-                    "Cannot find the sha256 checksum of the packages: "
-                    + ", ".join(no_checksum)
-                ),
-            )
-        )
-        await db.flush()
         return {}
     sign_task_payload = {
         "id": sign_task.id,
@@ -387,6 +395,7 @@ async def get_available_sign_task(
         "sign_files": bool(sign_task.sign_key.add_files_signature),
     }
     packages = []
+    no_repo = []
 
     repo_mapping = await __get_build_repos(db, sign_task.build_id)
     for src_rpm in build_src_rpms:
@@ -396,7 +405,10 @@ async def get_available_sign_task(
             debug=False,
             platform_id=build_task.platform_id,
         )
-        repo = repo_mapping[repo_unique_key]
+        repo = repo_mapping.get(repo_unique_key)
+        if repo is None:
+            no_repo.append(src_rpm.artifact.name)
+            continue
         packages.append({
             "id": src_rpm.artifact.id,
             "name": src_rpm.artifact.name,
@@ -420,7 +432,10 @@ async def get_available_sign_task(
             debug=debug,
             platform_id=build_task.platform_id,
         )
-        repo = repo_mapping[repo_unique_key]
+        repo = repo_mapping.get(repo_unique_key)
+        if repo is None:
+            no_repo.append(binary_rpm.artifact.name)
+            continue
         packages.append({
             "id": binary_rpm.artifact.id,
             "name": binary_rpm.artifact.name,
@@ -437,6 +452,15 @@ async def get_available_sign_task(
                 build_task.platform.name if build_task.platform else None
             ),
         })
+    if no_repo:
+        # the packages cannot be downloaded by the sign node
+        await _fail_sign_task(
+            db,
+            sign_task.id,
+            "Cannot find the build repository of the packages: "
+            + ", ".join(sorted(no_repo)),
+        )
+        return {}
     sign_task_payload["packages"] = packages
     await db.flush()
     return sign_task_payload
