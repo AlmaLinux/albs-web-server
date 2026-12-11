@@ -432,7 +432,7 @@ def get_repo_modules(
     modular_build_payload: dict,
 ):
     async def func(*args, **kwargs):
-        return get_modules_href()
+        return [get_modules_href()]
 
     monkeypatch.setattr(PulpClient, "get_repo_modules", func)
 

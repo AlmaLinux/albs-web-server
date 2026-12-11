@@ -331,27 +331,6 @@ def defaults_href(defaults_id):
     return f"/pulp/api/v3/content/rpm/modulemd_defaults/{defaults_id}/"
 
 
-async def test_module_defaults_of_other_repository_are_not_changed(
-    pulp_module,
-):
-    module_id, repo_ids, _ = pulp_module
-    add_to_repo(module_id, repo_ids["target-repo"])
-    defaults_id, defaults_snippet = add_defaults("common")
-    add_to_repo(defaults_id, repo_ids["target-repo"])
-    add_to_repo(defaults_id, repo_ids["other-product-repo"])
-    uploader = make_uploader()
-
-    with pytest.raises(UploadError) as error:
-        await uploader.upload_rpm_modules(
-            module_content(profile="minimal"),
-            repo_href=repo_href(repo_ids["target-repo"]),
-        )
-
-    assert error.value.status == status.HTTP_409_CONFLICT
-    assert "other-product-repo" in error.value.detail
-    assert stored_defaults(defaults_id) == defaults_snippet
-
-
 async def test_same_module_defaults_of_other_repository_are_reused(
     pulp_module,
 ):
@@ -389,26 +368,6 @@ async def test_module_defaults_of_other_stream_are_not_changed(pulp_module):
     assert stored_defaults(defaults_id) == defaults_snippet
 
 
-async def test_module_defaults_of_target_repository_only_are_updated(
-    pulp_module,
-):
-    module_id, repo_ids, _ = pulp_module
-    add_to_repo(module_id, repo_ids["target-repo"])
-    defaults_id, defaults_snippet = add_defaults("minimal")
-    add_to_repo(defaults_id, repo_ids["target-repo"])
-    uploader = make_uploader()
-
-    _, _, defaults_hrefs = await uploader.upload_rpm_modules(
-        module_content(profile="common"),
-        repo_href=repo_href(repo_ids["target-repo"]),
-    )
-
-    assert defaults_hrefs == [defaults_href(defaults_id)]
-    assert stored_defaults(defaults_id) != defaults_snippet
-    assert "[common]" in stored_defaults(defaults_id)
-    assert not uploader.pulp.mock_calls
-
-
 async def test_module_removed_from_other_repository_is_updated(pulp_module):
     module_id, repo_ids, snippet = pulp_module
     add_to_repo(module_id, repo_ids["target-repo"])
@@ -422,24 +381,6 @@ async def test_module_removed_from_other_repository_is_updated(pulp_module):
     )
 
     assert stored_snippet(module_id) == new_snippet
-
-
-async def test_module_defaults_removed_from_other_repository_are_updated(
-    pulp_module,
-):
-    module_id, repo_ids, _ = pulp_module
-    add_to_repo(module_id, repo_ids["target-repo"])
-    defaults_id, defaults_snippet = add_defaults("minimal")
-    add_to_repo(defaults_id, repo_ids["target-repo"])
-    add_to_repo(defaults_id, repo_ids["other-product-repo"], removed=True)
-    uploader = make_uploader()
-
-    await uploader.upload_rpm_modules(
-        module_content(profile="common"),
-        repo_href=repo_href(repo_ids["target-repo"]),
-    )
-
-    assert "[common]" in stored_defaults(defaults_id)
 
 
 async def test_privileged_upload_changes_module_of_other_repository(
@@ -462,15 +403,89 @@ async def test_privileged_upload_changes_module_of_other_repository(
     assert stored_snippet(module_id) == new_snippet
 
 
-async def test_privileged_upload_changes_module_defaults_of_other_repository(
+@pytest.mark.parametrize(
+    "other_repo",
+    [None, "other-product-repo", "removed-from-other-repo"],
+)
+@pytest.mark.parametrize("can_change_shared_content", [False, True])
+async def test_module_defaults_are_not_changed_in_place(
     pulp_module,
+    other_repo,
+    can_change_shared_content,
+):
+    """
+    Changed module defaults are created as new content which replaces
+    the existing ones in the target repository, whoever uploads them and
+    whichever other repositories contain the existing ones.
+    """
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    defaults_id, defaults_snippet = add_defaults("minimal")
+    add_to_repo(defaults_id, repo_ids["target-repo"])
+    if other_repo:
+        add_to_repo(
+            defaults_id,
+            repo_ids["other-product-repo"],
+            removed=other_repo == "removed-from-other-repo",
+        )
+    uploader = make_uploader(
+        can_change_shared_content=can_change_shared_content
+    )
+    uploader.pulp.create_module_defaults.return_value = "new-defaults-href"
+
+    _, _, defaults_hrefs = await uploader.upload_rpm_modules(
+        module_content(profile="common"),
+        repo_href=repo_href(repo_ids["target-repo"]),
+    )
+
+    assert defaults_hrefs == ["new-defaults-href"]
+    name, stream, profiles, snippet = (
+        uploader.pulp.create_module_defaults.await_args.args
+    )
+    assert (name, stream, profiles) == ("testmodule", "1", ["common"])
+    assert "[common]" in snippet
+    assert stored_defaults(defaults_id) == defaults_snippet
+    assert uploader.replaced_defaults_hrefs == [defaults_href(defaults_id)]
+
+
+async def test_replaced_module_defaults_are_removed_from_repository(
+    pulp_module,
+    monkeypatch,
 ):
     module_id, repo_ids, _ = pulp_module
     add_to_repo(module_id, repo_ids["target-repo"])
     defaults_id, _ = add_defaults("minimal")
     add_to_repo(defaults_id, repo_ids["target-repo"])
-    add_to_repo(defaults_id, repo_ids["other-product-repo"])
-    uploader = make_uploader(can_change_shared_content=True)
+    monkeypatch.setattr(
+        "alws.utils.uploader."
+        "get_removed_rpm_packages_from_latest_repo_version",
+        lambda repo_id: [],
+    )
+    uploader = make_uploader()
+    uploader.pulp.create_module_defaults.return_value = "new-defaults-href"
+    uploader.pulp.get_repo_modules.return_value = ["old-module-href"]
+
+    await uploader.upload_modules(
+        repo_href(repo_ids["target-repo"]),
+        module_content(profile="common"),
+    )
+
+    uploader.pulp.modify_repository.assert_awaited_once_with(
+        repo_href(repo_ids["target-repo"]),
+        add=[
+            f"/pulp/api/v3/content/rpm/modulemds/{module_id}/",
+            "new-defaults-href",
+        ],
+        remove=["old-module-href", defaults_href(defaults_id)],
+    )
+
+
+async def test_module_defaults_already_in_repository_are_kept(pulp_module):
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    defaults_id, _ = add_defaults("common")
+    add_to_repo(defaults_id, repo_ids["target-repo"])
+    uploader = make_uploader()
 
     _, _, defaults_hrefs = await uploader.upload_rpm_modules(
         module_content(profile="common"),
@@ -478,7 +493,8 @@ async def test_privileged_upload_changes_module_defaults_of_other_repository(
     )
 
     assert defaults_hrefs == [defaults_href(defaults_id)]
-    assert "[common]" in stored_defaults(defaults_id)
+    assert uploader.replaced_defaults_hrefs == []
+    assert not uploader.pulp.mock_calls
 
 
 @pytest.fixture

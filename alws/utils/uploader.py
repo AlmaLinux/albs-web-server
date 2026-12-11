@@ -52,6 +52,8 @@ class MetadataUploader:
         self.session = session
         self.repo_name = repo_name
         self.can_change_shared_content = can_change_shared_content
+        # module defaults of the target repository replaced by the upload
+        self.replaced_defaults_hrefs = []
 
     async def get_related_build_ids(self, repo_href: str) -> typing.Set[int]:
         """
@@ -210,6 +212,36 @@ class MetadataUploader:
             for name, pulp_id in sorted(pulp_session.execute(query).all())
         }
 
+    @staticmethod
+    def get_repo_module_defaults(
+        pulp_session,
+        module_name: str,
+        repo_href: str,
+    ) -> typing.List[str]:
+        """
+        Returns the hrefs of the defaults of the module in the latest
+        version of the repository.
+        """
+        defaults_ids = pulp_session.execute(
+            select(RpmModulemdDefaults.content_ptr_id)
+            .join(
+                CoreRepositoryContent,
+                CoreRepositoryContent.content_id
+                == RpmModulemdDefaults.content_ptr_id,
+            )
+            .where(
+                RpmModulemdDefaults.module == module_name,
+                CoreRepositoryContent.repository_id
+                == get_uuid_from_pulp_href(repo_href),
+                CoreRepositoryContent.version_removed_id.is_(None),
+            )
+            .distinct()
+        ).scalars().all()
+        return sorted(
+            f'/pulp/api/v3/content/rpm/modulemd_defaults/{defaults_id}/'
+            for defaults_id in defaults_ids
+        )
+
     async def upload_module_defaults(
         self,
         pulp_session,
@@ -219,8 +251,15 @@ class MetadataUploader:
         repo_href: typing.Optional[str] = None,
     ) -> typing.Optional[str]:
         """
-        Creates or updates the defaults of the module stream in Pulp and
-        returns their href, or None if the module has no defaults.
+        Returns the href of the defaults of the module stream in Pulp,
+        creating them if Pulp has no identical ones, or None if the module
+        has no defaults.
+
+        Module defaults in Pulp are shared by every repository that
+        contains them, so existing defaults are never changed: different
+        defaults are created as new content, which replaces the defaults
+        of the module in the target repository. The defaults they replace
+        are recorded in replaced_defaults_hrefs to be removed from it.
         """
         defaults_snippet = index.get_module_defaults_as_str(module.name)
         default_profiles = index.get_module_default_profiles(
@@ -244,70 +283,33 @@ class MetadataUploader:
         )
         if identical_defaults:
             logging.info("Module defaults are already present in Pulp")
-            return (
+            href = (
                 f'/pulp/api/v3/content/rpm/modulemd_defaults/'
                 f'{identical_defaults.content_ptr_id}/'
             )
-        pulp_defaults = (
-            pulp_session.execute(
-                select(RpmModulemdDefaults).where(
-                    RpmModulemdDefaults.module == module.name,
-                    RpmModulemdDefaults.stream == module.stream,
-                )
+        elif dry_run:
+            logging.info(
+                "DRY_RUN: Module defaults are not present in Pulp, creating"
             )
-            .scalars()
-            .first()
-        )
-        if not pulp_defaults:
-            if dry_run:
-                logging.info(
-                    "DRY_RUN: Module defaults are not present in Pulp, "
-                    "creating"
-                )
-                return None
+            return None
+        else:
             logging.info("Module defaults are not present in Pulp, creating")
-            return await self.pulp.create_module_defaults(
+            href = await self.pulp.create_module_defaults(
                 module.name,
                 module.stream,
                 default_profiles,
                 defaults_snippet,
             )
-        # Module defaults in Pulp are shared by every repository that
-        # contains them, changing them would change them all
-        other_repos = self.get_other_content_repos(
-            pulp_session, pulp_defaults.content_ptr_id, repo_href
-        )
-        await self.check_shared_content_change(
-            f"Modulemd-defaults document of module "
-            f"{module.name}:{module.stream}",
-            other_repos,
-            repo_href,
-        )
-        if dry_run:
-            logging.info("DRY_RUN: Updating existing module defaults in Pulp")
-            return None
-        logging.info("Updating existing module defaults in Pulp")
-        pulp_session.execute(
-            update(RpmModulemdDefaults)
-            .where(
-                RpmModulemdDefaults.content_ptr_id
-                == pulp_defaults.content_ptr_id
-            )
-            .values(
-                profiles=default_profiles,
-                snippet=defaults_snippet,
-                digest=defaults_checksum,
-            )
-        )
-        pulp_session.execute(
-            update(CoreContent)
-            .where(CoreContent.pulp_id == pulp_defaults.content_ptr_id)
-            .values(pulp_last_updated=datetime.datetime.now())
-        )
-        return (
-            f'/pulp/api/v3/content/rpm/modulemd_defaults/'
-            f'{pulp_defaults.content_ptr_id}/'
-        )
+        if repo_href and not dry_run:
+            for replaced in self.get_repo_module_defaults(
+                pulp_session, module.name, repo_href
+            ):
+                if (
+                    replaced != href
+                    and replaced not in self.replaced_defaults_hrefs
+                ):
+                    self.replaced_defaults_hrefs.append(replaced)
+        return href
 
     async def upload_rpm_modules(
         self,
@@ -469,7 +471,11 @@ class MetadataUploader:
             await self.pulp.modify_repository(
                 repo_href,
                 add=final_additions,
-                remove=modules_in_version,
+                remove=modules_in_version + [
+                    href
+                    for href in self.replaced_defaults_hrefs
+                    if href not in final_additions
+                ],
             )
         if dry_run:
             logging.info("DRY_RUN: Modules upload has been finished")
