@@ -664,3 +664,90 @@ async def test_module_of_product_repository_is_not_changed_from_build(
 
     assert error.value.status == status.HTTP_409_CONFLICT
     assert stored_snippet(module_id) == snippet
+
+
+async def test_privileged_upload_publishes_repositories_sharing_module(
+    pulp_module,
+    monkeypatch,
+):
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    add_to_repo(module_id, repo_ids["other-product-repo"])
+    monkeypatch.setattr(
+        "alws.utils.uploader."
+        "get_removed_rpm_packages_from_latest_repo_version",
+        lambda repo_id: [],
+    )
+    uploader = make_uploader(can_change_shared_content=True)
+    uploader.pulp.get_repo_modules.return_value = []
+
+    await uploader.upload_modules(
+        repo_href(repo_ids["target-repo"]),
+        module_content(description="Changed description"),
+    )
+
+    published = [
+        call.args[0]
+        for call in uploader.pulp.create_rpm_publication.await_args_list
+    ]
+    assert sorted(published) == sorted([
+        repo_href(repo_ids["target-repo"]),
+        repo_href(repo_ids["other-product-repo"]),
+    ])
+
+
+async def test_module_change_publishes_build_repository_sharing_module(
+    async_session: AsyncSession,
+    pulp_module,
+    build_repos,
+    monkeypatch,
+):
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    add_to_repo(module_id, repo_ids["build-repo"])
+    monkeypatch.setattr(
+        "alws.utils.uploader."
+        "get_removed_rpm_packages_from_latest_repo_version",
+        lambda repo_id: [],
+    )
+    uploader = make_uploader(session=async_session)
+    uploader.pulp.get_repo_modules.return_value = []
+
+    await uploader.upload_modules(
+        repo_href(repo_ids["target-repo"]),
+        module_content(description="Changed description"),
+    )
+
+    published = [
+        call.args[0]
+        for call in uploader.pulp.create_rpm_publication.await_args_list
+    ]
+    assert sorted(published) == sorted([
+        repo_href(repo_ids["target-repo"]),
+        repo_href(repo_ids["build-repo"]),
+    ])
+
+
+async def test_unchanged_module_does_not_publish_other_repositories(
+    pulp_module,
+    monkeypatch,
+):
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    add_to_repo(module_id, repo_ids["other-product-repo"])
+    monkeypatch.setattr(
+        "alws.utils.uploader."
+        "get_removed_rpm_packages_from_latest_repo_version",
+        lambda repo_id: [],
+    )
+    uploader = make_uploader(can_change_shared_content=True)
+    uploader.pulp.get_repo_modules.return_value = []
+
+    await uploader.upload_modules(
+        repo_href(repo_ids["target-repo"]),
+        module_content(),
+    )
+
+    uploader.pulp.create_rpm_publication.assert_awaited_once_with(
+        repo_href(repo_ids["target-repo"])
+    )

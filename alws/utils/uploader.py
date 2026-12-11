@@ -54,6 +54,9 @@ class MetadataUploader:
         self.can_change_shared_content = can_change_shared_content
         # module defaults of the target repository replaced by the upload
         self.replaced_defaults_hrefs = []
+        # other repositories containing modules changed in place, their
+        # metadata is published again along with the target repository
+        self.shared_repos_hrefs = []
 
     async def get_related_build_ids(self, repo_href: str) -> typing.Set[int]:
         """
@@ -404,6 +407,9 @@ class MetadataUploader:
                             .values(pulp_last_updated=datetime.datetime.now())
                         )
                         pulp_href = f'/pulp/api/v3/content/rpm/modulemds/{pulp_module.content_ptr_id}/'
+                        for other_href in other_repos.values():
+                            if other_href not in self.shared_repos_hrefs:
+                                self.shared_repos_hrefs.append(other_href)
                 if pulp_href:
                     module_hrefs.append(pulp_href)
 
@@ -491,6 +497,14 @@ class MetadataUploader:
             )
         logging.info("Publishing new repository version")
         await self.pulp.create_rpm_publication(repo_href)
+        for other_href in self.shared_repos_hrefs:
+            if other_href == repo_href:
+                continue
+            logging.info(
+                "Publishing %s, which contains the changed modules too",
+                other_href,
+            )
+            await self.pulp.create_rpm_publication(other_href)
         logging.info("Modules upload has been finished")
 
     async def process_uploaded_files(
