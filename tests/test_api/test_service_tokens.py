@@ -1,0 +1,240 @@
+import typing
+import uuid
+
+import httpx
+import jwt
+from sqlalchemy import delete, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from alws import models
+from alws.app import app
+from alws.auth.service_tokens import (
+    issue_service_token,
+    revoke_service_token,
+)
+from alws.config import settings
+from alws.constants import SignStatus
+from alws.utils import jwt_utils
+from tests.constants import ADMIN_USER_ID
+from tests.mock_classes import BaseAsyncTestCase
+
+
+async def call(
+    method: str,
+    endpoint: str,
+    token: str,
+    json: typing.Any = None,
+) -> httpx.Response:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url='http://localhost:8080',
+    ) as client:
+        return await client.request(
+            method,
+            endpoint,
+            json=json,
+            headers={'Authorization': f'Bearer {token}'},
+        )
+
+
+async def new_token(session: AsyncSession, name: str) -> typing.Tuple[str, str]:
+    user = await session.get(models.User, ADMIN_USER_ID)
+    token = await issue_service_token(session, user, name, 3600)
+    await session.commit()
+    claims = jwt.decode(token, options={'verify_signature': False})
+    return token, claims['jti']
+
+
+class TestServiceTokens(BaseAsyncTestCase):
+    async def test_revoked_token_is_refused(self, async_session: AsyncSession):
+        token, token_id = await new_token(async_session, 'node-revoked')
+        ping = {'active_tasks': []}
+        response = await call('post', '/api/v1/build_node/ping', token, ping)
+        assert response.status_code == 200, response.text
+
+        await revoke_service_token(async_session, token_id)
+        await async_session.commit()
+        response = await call('post', '/api/v1/build_node/ping', token, ping)
+        assert response.status_code == 401, response.text
+
+    async def test_unknown_token_id_is_refused(self):
+        token = jwt_utils.generate_JWT_token(
+            str(ADMIN_USER_ID), settings.jwt_secret, 'HS256'
+        )
+        data = jwt.decode(token, options={'verify_signature': False})
+        data['jti'] = str(uuid.uuid4())
+        forged = jwt.encode(data, settings.jwt_secret, algorithm='HS256')
+        response = await call(
+            'post',
+            '/api/v1/build_node/ping',
+            forged,
+            {'active_tasks': []},
+        )
+        assert response.status_code == 401, response.text
+
+    async def test_token_without_id_refused_when_required(
+        self,
+        monkeypatch,
+        async_session: AsyncSession,
+    ):
+        monkeypatch.setattr(settings, 'service_token_required', True)
+        ping = {'active_tasks': []}
+        response = await call(
+            'post', '/api/v1/build_node/ping', self.token, ping
+        )
+        assert response.status_code == 403, response.text
+        token, _ = await new_token(async_session, 'node-required')
+        response = await call('post', '/api/v1/build_node/ping', token, ping)
+        assert response.status_code == 200, response.text
+
+    async def test_build_task_completed_only_by_its_node(
+        self,
+        async_session: AsyncSession,
+        start_build,
+    ):
+        token_a, token_a_id = await new_token(async_session, 'node-a')
+        token_b, _ = await new_token(async_session, 'node-b')
+        response = await call(
+            'post',
+            '/api/v1/build_node/get_task',
+            token_a,
+            {'supported_arches': ['src', 'x86_64', 'i686', 'aarch64']},
+        )
+        assert response.status_code == 200, response.text
+        task_id = response.json()['id']
+        claimed_by = (
+            await async_session.execute(
+                select(models.BuildTask.claimed_by).where(
+                    models.BuildTask.id == task_id
+                )
+            )
+        ).scalar_one()
+        assert claimed_by == token_a_id
+
+        payload = {
+            'task_id': task_id,
+            'status': 'failed',
+            'artifacts': [],
+            'stats': {},
+        }
+        for token in (token_b, self.token):
+            response = await call(
+                'post', '/api/v1/build_node/build_done', token, payload
+            )
+            assert response.status_code == 403, response.text
+        response = await call(
+            'post', '/api/v1/build_node/build_done', token_a, payload
+        )
+        assert response.status_code == 200, response.text
+
+    async def test_task_taken_without_token_id_stays_open(
+        self,
+        async_session: AsyncSession,
+        start_build,
+    ):
+        # Tasks handed out before the nodes got their own tokens
+        task = (
+            (await async_session.execute(select(models.BuildTask)))
+            .scalars()
+            .first()
+        )
+        assert task.claimed_by is None
+        response = await call(
+            'post',
+            '/api/v1/build_node/build_done',
+            self.token,
+            {
+                'task_id': task.id,
+                'status': 'failed',
+                'artifacts': [],
+                'stats': {},
+            },
+        )
+        assert response.status_code == 200, response.text
+
+    async def test_sign_task_completed_only_by_its_node(
+        self,
+        async_session: AsyncSession,
+        regular_build: models.Build,
+        sign_key: models.SignKey,
+    ):
+        token_a, token_a_id = await new_token(async_session, 'sign-a')
+        token_b, _ = await new_token(async_session, 'sign-b')
+        task = models.SignTask(
+            build_id=regular_build.id,
+            sign_key_id=sign_key.id,
+            status=SignStatus.IN_PROGRESS,
+            claimed_by=token_a_id,
+        )
+        async_session.add(task)
+        await async_session.commit()
+        payload = {'build_id': regular_build.id, 'success': False}
+        endpoint = f'/api/v1/sign-tasks/{task.id}/complete/'
+        try:
+            response = await call('post', endpoint, token_b, payload)
+            assert response.status_code == 403, response.text
+            response = await call('post', endpoint, token_a, payload)
+            assert response.status_code == 200, response.text
+        finally:
+            await async_session.execute(
+                delete(models.SignTask).where(models.SignTask.id == task.id)
+            )
+            await async_session.commit()
+
+    async def test_test_task_result_only_from_its_node(
+        self,
+        async_session: AsyncSession,
+        build_done,
+    ):
+        token_a, token_a_id = await new_token(async_session, 'alts-a')
+        token_b, _ = await new_token(async_session, 'alts-b')
+        response = await call('get', '/api/v1/tests/get_test_tasks/', token_a)
+        assert response.status_code == 200, response.text
+        task_id = response.json()[0]['bs_task_id']
+        claimed_by = (
+            await async_session.execute(
+                select(models.TestTask.claimed_by).where(
+                    models.TestTask.id == task_id
+                )
+            )
+        ).scalar_one()
+        assert claimed_by == token_a_id
+
+        payload = {'api_version': '1', 'result': {}}
+        endpoint = f'/api/v1/tests/{task_id}/result/'
+        response = await call('post', endpoint, token_b, payload)
+        assert response.status_code == 403, response.text
+        response = await call('post', endpoint, token_a, payload)
+        assert response.status_code == 200, response.text
+
+    async def test_ping_keeps_alive_only_own_tasks(
+        self,
+        async_session: AsyncSession,
+        start_build,
+    ):
+        _, token_a_id = await new_token(async_session, 'ping-a')
+        token_b, _ = await new_token(async_session, 'ping-b')
+        task_id = (
+            await async_session.execute(select(models.BuildTask.id).limit(1))
+        ).scalar_one()
+        await async_session.execute(
+            update(models.BuildTask)
+            .where(models.BuildTask.id == task_id)
+            .values(claimed_by=token_a_id, ts=None)
+        )
+        await async_session.commit()
+        response = await call(
+            'post',
+            '/api/v1/build_node/ping',
+            token_b,
+            {'active_tasks': [task_id]},
+        )
+        assert response.status_code == 200, response.text
+        ts = (
+            await async_session.execute(
+                select(models.BuildTask.ts).where(
+                    models.BuildTask.id == task_id
+                )
+            )
+        ).scalar_one()
+        assert ts is None

@@ -272,6 +272,7 @@ async def get_available_gen_key_task(
 async def get_available_sign_task(
     db: AsyncSession,
     key_ids: typing.List[str],
+    claimed_by: typing.Optional[str] = None,
 ) -> typing.Dict[str, typing.Any]:
     sign_tasks = await db.execute(
         select(models.SignTask)
@@ -301,7 +302,7 @@ async def get_available_sign_task(
     await db.execute(
         update(models.SignTask)
         .where(models.SignTask.id == sign_task.id)
-        .values(status=SignStatus.IN_PROGRESS)
+        .values(status=SignStatus.IN_PROGRESS, claimed_by=claimed_by)
     )
 
     build_src_rpms = await db.execute(

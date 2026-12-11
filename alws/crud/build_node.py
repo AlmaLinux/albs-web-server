@@ -43,6 +43,7 @@ from alws.utils.rpm_package import get_rpm_packages_info
 async def get_available_build_task(
     db: AsyncSession,
     request: build_node_schema.RequestTask,
+    claimed_by: typing.Optional[str] = None,
 ) -> typing.Optional[models.BuildTask]:
     # TODO: here should be config value
     ts_expired = datetime.datetime.utcnow() - datetime.timedelta(minutes=20)
@@ -112,6 +113,7 @@ async def get_available_build_task(
         return
     db_task.ts = datetime.datetime.utcnow()
     db_task.status = BuildTaskStatus.STARTED
+    db_task.claimed_by = claimed_by
     await db.flush()
     return db_task
 
@@ -295,8 +297,20 @@ async def create_build_log_repo(db: AsyncSession, task: models.BuildTask):
     await db.flush()
 
 
-async def ping_tasks(db: AsyncSession, task_list: typing.List[int]):
-    query = models.BuildTask.id.in_(task_list)
+async def ping_tasks(
+    db: AsyncSession,
+    task_list: typing.List[int],
+    claimed_by: typing.Optional[str] = None,
+):
+    # A node keeps alive only the tasks it was handed out, or those
+    # taken with a token without an ID
+    query = sqlalchemy.and_(
+        models.BuildTask.id.in_(task_list),
+        sqlalchemy.or_(
+            models.BuildTask.claimed_by.is_(None),
+            models.BuildTask.claimed_by == claimed_by,
+        ),
+    )
     now = datetime.datetime.utcnow()
     await db.execute(update(models.BuildTask).where(query).values(ts=now))
     await db.flush()

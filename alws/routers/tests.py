@@ -7,11 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import dramatiq, models
 from alws.auth import get_current_user
+from alws.auth.service_tokens import get_token_id
 from alws.crud import build as build_crud
 from alws.crud import test
 from alws.dependencies import get_async_db_key
 from alws.perms import actions
-from alws.perms.dependencies import require_service
+from alws.perms.dependencies import require_service, require_task_claim
 from alws.schemas import test_schema
 
 router = APIRouter(
@@ -34,7 +35,19 @@ public_router = APIRouter(
 async def update_test_task_result(
     test_task_id: int,
     result: test_schema.TestTaskResult,
+    session: AsyncSession = Depends(
+        AsyncSessionDependency(key=get_async_db_key())
+    ),
+    user: models.User = Depends(require_service),
 ):
+    claimed_by = (
+        await session.execute(
+            select(models.TestTask.claimed_by).where(
+                models.TestTask.id == test_task_id
+            )
+        )
+    ).scalar_one_or_none()
+    require_task_claim(claimed_by, user)
     dramatiq.tests.complete_test_task.send(test_task_id, result.model_dump())
     return {'ok': True}
 
@@ -48,8 +61,11 @@ async def get_test_tasks(
     session: AsyncSession = Depends(
         AsyncSessionDependency(key=get_async_db_key())
     ),
+    user: models.User = Depends(require_service),
 ):
-    return await test.get_available_test_tasks(session)
+    return await test.get_available_test_tasks(
+        session, claimed_by=get_token_id(user)
+    )
 
 
 @router.put('/build/{build_id}/restart')

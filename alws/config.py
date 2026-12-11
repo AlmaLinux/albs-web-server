@@ -137,6 +137,13 @@ class Settings(BaseSettings):
     # users relying on the former access can be found before it's cut off.
     permissions_enforce: bool = True
 
+    # When True, the node endpoints accept only service tokens with an ID
+    # (issued by scripts/generate_token.py), and a task taken
+    # with a token without one can't be completed. See
+    # alws.auth.service_tokens. Turn it on once every node, sign node and
+    # the test system has a token with an ID.
+    service_token_required: bool = False
+
     logging_level: Optional[str] = 'INFO'
 
     frontend_baseurl: Annotated[str, Field(validate_default=True)] = (

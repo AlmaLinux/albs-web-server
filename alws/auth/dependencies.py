@@ -3,7 +3,6 @@ from fastapi_sqla import AsyncSessionDependency
 from fastapi_users.authentication.strategy import (
     AccessTokenDatabase,
     DatabaseStrategy,
-    JWTStrategy,
 )
 from fastapi_users_db_sqlalchemy import SQLAlchemyUserDatabase
 from fastapi_users_db_sqlalchemy.access_token import (
@@ -11,6 +10,7 @@ from fastapi_users_db_sqlalchemy.access_token import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from alws.auth.service_tokens import ServiceTokenJWTStrategy
 from alws.config import settings
 from alws.dependencies import get_async_db_key
 from alws.models import User, UserAccessToken, UserOauthAccount
@@ -47,5 +47,5 @@ def get_database_strategy(
     return DatabaseStrategy(access_token_db, lifetime_seconds=3600)
 
 
-def get_jwt_strategy() -> JWTStrategy:
-    return JWTStrategy(settings.jwt_secret, lifetime_seconds=86400)
+def get_jwt_strategy() -> ServiceTokenJWTStrategy:
+    return ServiceTokenJWTStrategy(settings.jwt_secret, lifetime_seconds=86400)

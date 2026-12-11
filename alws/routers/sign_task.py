@@ -10,11 +10,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import dramatiq
 from alws.auth import get_current_user
+from alws.auth.service_tokens import get_token_id
 from alws.crud import sign_task
 from alws.dependencies import get_async_db_key, get_redis
 from alws.models import User
 from alws.perms import actions
-from alws.perms.dependencies import is_service_websocket, require_service
+from alws.perms.dependencies import (
+    is_service_websocket,
+    require_service,
+    require_task_claim,
+)
 from alws.perms.enforcement import deny
 from alws.schemas import sign_schema
 
@@ -55,8 +60,11 @@ async def create_sign_task(
 async def get_available_sign_task(
     payload: sign_schema.SignTaskGet,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(require_service),
 ) -> typing.Union[sign_schema.AvailableSignTask, dict]:
-    result = await sign_task.get_available_sign_task(db, payload.key_ids)
+    result = await sign_task.get_available_sign_task(
+        db, payload.key_ids, claimed_by=get_token_id(user)
+    )
     if any([
         not result.get(item) for item in ['build_id', 'id', 'keyid', 'packages']
     ]):
@@ -73,8 +81,10 @@ async def complete_sign_task(
     sign_task_id: int,
     payload: sign_schema.SignTaskComplete,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(require_service),
 ):
     task = await sign_task.get_sign_task(db, sign_task_id)
+    require_task_claim(task.claimed_by, user)
     task.ts = datetime.datetime.utcnow() + datetime.timedelta(hours=2)
     await db.flush()
     dramatiq.sign_task.complete_sign_task.send(
