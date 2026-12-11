@@ -10,6 +10,7 @@ from alws.utils.errata import (
     debrand_description_and_title,
     debrand_id,
     debrand_reference,
+    dump_errata_to_html,
     is_errata_package_matched,
     render_copyright,
 )
@@ -436,3 +437,86 @@ def test_is_errata_package_matched(package, expected):
 def test_render_copyright(copyright: str, expected: str):
     year = str(datetime.datetime.utcnow().year)
     assert render_copyright(copyright) == expected.replace("{year}", year)
+
+
+def make_erratum(updateinfo_id: str = "ALSA-2024:0001", **overrides) -> dict:
+    record = {
+        "updateinfo_id": updateinfo_id,
+        "title": "foo security update",
+        "type": "security",
+        "severity": "Moderate",
+        "description": "Fixes CVE-2024-0001",
+        "issued_date": datetime.datetime(2024, 1, 2),
+        "updated_date": datetime.datetime(2024, 1, 3),
+        "references": [
+            {
+                "href": "https://errata.almalinux.org/8/ALSA-2024-0001.html",
+                "type": "self",
+                "id": updateinfo_id,
+                "title": updateinfo_id,
+            }
+        ],
+        "pkglist": {
+            "name": "AlmaLinux-8",
+            "shortname": "AlmaLinux-8",
+            "packages": [
+                {"arch": "x86_64", "filename": "foo.rpm", "sum": "bb"},
+            ],
+        },
+    }
+    record.update(overrides)
+    return record
+
+
+class TestErrataPage:
+    def test_errata_text_is_escaped(self):
+        page = dump_errata_to_html(
+            make_erratum(
+                title="<b>foo</b> update",
+                description="Fixes <script>alert(1)</script>",
+            )
+        )
+        assert "<script>alert(1)</script>" not in page
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+        assert "&lt;b&gt;foo&lt;/b&gt; update" in page
+        # The markup of the template itself is kept
+        assert '<script src="../assets/jquery.js"' in page
+        assert "<strong>Description:</strong>" in page
+
+    def test_only_http_references_are_linked(self):
+        references = [
+            {
+                "href": "https://access.redhat.com/errata/RHSA-2024:0001",
+                "type": "rhsa",
+                "id": "RHSA-2024:0001",
+                "title": "RHSA-2024:0001",
+            },
+            {
+                "href": "javascript:alert(1)",
+                "type": "cve",
+                "id": "CVE-2024-0001",
+                "title": "CVE-2024-0001",
+            },
+            {
+                "href": " JavaScript:alert(2)",
+                "type": "cve",
+                "id": "CVE-2024-0002",
+                "title": "CVE-2024-0002",
+            },
+            {
+                "href": "http://example.com/a\"onclick=\"x",
+                "type": "bugzilla",
+                "id": "1",
+                "title": "1",
+            },
+        ]
+        page = dump_errata_to_html(make_erratum(references=references))
+        assert (
+            '<a href="https://access.redhat.com/errata/RHSA-2024:0001">'
+            in page
+        )
+        assert "javascript:" not in page.lower()
+        assert "CVE-2024-0001" in page
+        assert "CVE-2024-0002" in page
+        assert '"onclick="' not in page
+        assert "http://example.com/a&#34;onclick=&#34;x" in page

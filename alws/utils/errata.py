@@ -5,6 +5,7 @@ import itertools
 import os
 import pathlib
 import re
+import urllib.parse
 from typing import Any, Dict, List, Union
 
 import createrepo_c as cr
@@ -443,11 +444,23 @@ def errata_page_template_source() -> str:
     return ERRATA_PAGE_TEMPLATE.read_text()
 
 
+def is_http_url(url) -> bool:
+    """Whether a URL is safe to link to from an errata page."""
+    if not isinstance(url, str):
+        return False
+    return urllib.parse.urlsplit(url.strip()).scheme.lower() in (
+        "http",
+        "https",
+    )
+
+
 @functools.lru_cache(maxsize=1)
 def _errata_page_template() -> jinja2.Template:
     # Compiled once: the pages of every erratum of a platform are
     # generated in a row
-    return jinja2.Template(errata_page_template_source())
+    env = jinja2.Environment(autoescape=True)
+    env.tests["http_url"] = is_http_url
+    return env.from_string(errata_page_template_source())
 
 
 def errata_page_file_name(errata) -> str:
