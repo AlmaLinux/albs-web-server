@@ -44,6 +44,23 @@ async def get_noarch_packages(
     return noarch_packages, debug_noarch_packages
 
 
+def _repoint_artifact(
+    artifact: models.BuildTaskArtifact,
+    href: str,
+    cas_hash: typing.Optional[str],
+):
+    if artifact.href != href and artifact.meta and 'sha256' in artifact.meta:
+        # the checksum was recorded for the package the artifact pointed
+        # to, which is not the one it points to from now on
+        artifact.meta = {
+            key: value
+            for key, value in artifact.meta.items()
+            if key != 'sha256'
+        }
+    artifact.href = href
+    artifact.cas_hash = cas_hash
+
+
 async def save_noarch_packages(
     db: AsyncSession,
     pulp_client: PulpClient,
@@ -107,13 +124,11 @@ async def save_noarch_packages(
             if artifact.name in noarch:
                 hrefs_to_delete.append(artifact.href)
                 href, cas_hash = noarch.pop(artifact.name)
-                artifact.href = href
-                artifact.cas_hash = cas_hash
+                _repoint_artifact(artifact, href, cas_hash)
             if artifact.name in debug_noarch:
                 debug_hrefs_to_delete.append(artifact.href)
                 href, cas_hash = debug_noarch.pop(artifact.name)
-                artifact.href = href
-                artifact.cas_hash = cas_hash
+                _repoint_artifact(artifact, href, cas_hash)
 
         artifacts_to_create = {**noarch, **debug_noarch}
         for name, values in artifacts_to_create.items():

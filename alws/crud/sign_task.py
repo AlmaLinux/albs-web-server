@@ -40,25 +40,22 @@ def _get_artifacts_sha256(
     artifacts: typing.List[models.BuildTaskArtifact],
 ) -> typing.Dict[int, typing.Optional[str]]:
     """
-    Returns the sha256 checksum of every artifact, by artifact id.
-    The checksum recorded when the build finished is used; artifacts
-    created before it was recorded are looked up in Pulp.
+    Returns the sha256 checksum of every artifact, by artifact id,
+    or None for an artifact whose package is not found in Pulp.
+
+    The checksum is looked up in Pulp by the artifact's current href.
+    The checksum recorded in the artifact meta when the build finished
+    is not used: the href of a noarch artifact is later pointed to the
+    package built for another architecture, which can differ from the
+    one the meta was recorded for.
     """
-    checksums = {}
-    missing = []
-    for artifact in artifacts:
-        sha256 = (artifact.meta or {}).get("sha256")
-        if sha256:
-            checksums[artifact.id] = sha256
-        else:
-            missing.append(artifact)
-    if missing:
-        pulp_info = get_rpm_packages_info(missing)
-        for artifact in missing:
-            checksums[artifact.id] = pulp_info.get(artifact.href, {}).get(
-                "sha256"
-            )
-    return checksums
+    if not artifacts:
+        return {}
+    pulp_info = get_rpm_packages_info(artifacts)
+    return {
+        artifact.id: pulp_info.get(artifact.href, {}).get("sha256")
+        for artifact in artifacts
+    }
 
 
 @dataclass(eq=True, frozen=True)

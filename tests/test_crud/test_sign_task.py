@@ -144,12 +144,38 @@ async def multi_platform_sign_task(
     await async_session.commit()
 
 
+@pytest.fixture
+def pulp_checksums(multi_platform_sign_task, monkeypatch):
+    """
+    Pulp package checksums by href, as get_rpm_packages_info returns them.
+    The checksums differ from the ones recorded in the artifact meta.
+    """
+    checksums = {
+        artifact.href: f"{artifact.id:064x}"[::-1]
+        for artifact in multi_platform_sign_task["artifacts"]
+    }
+
+    def get_rpm_packages_info(artifacts):
+        return {
+            artifact.href: {"sha256": checksums[artifact.href]}
+            for artifact in artifacts
+            if artifact.href in checksums
+        }
+
+    monkeypatch.setattr(
+        "alws.crud.sign_task.get_rpm_packages_info",
+        get_rpm_packages_info,
+    )
+    return checksums
+
+
 @pytest.mark.anyio
 class TestGetAvailableSignTask:
     async def test_payload_contains_platform_info(
         self,
         async_session: AsyncSession,
         multi_platform_sign_task,
+        pulp_checksums,
     ):
         sign_key = multi_platform_sign_task["sign_key"]
         platforms = multi_platform_sign_task["platforms"]
@@ -183,10 +209,11 @@ class TestGetAvailableSignTask:
         self,
         async_session: AsyncSession,
         multi_platform_sign_task,
+        pulp_checksums,
     ):
         sign_key = multi_platform_sign_task["sign_key"]
         expected = {
-            artifact.id: artifact.meta["sha256"]
+            artifact.id: pulp_checksums[artifact.href]
             for artifact in multi_platform_sign_task["artifacts"]
         }
 
@@ -205,27 +232,26 @@ class TestGetAvailableSignTask:
         for package in response["packages"]:
             assert package["checksum"] == expected[package["id"]]
 
-    async def test_checksum_is_taken_from_pulp_without_build_meta(
+    async def test_checksum_is_taken_from_pulp_not_from_build_meta(
         self,
         async_session: AsyncSession,
         multi_platform_sign_task,
-        monkeypatch,
+        pulp_checksums,
     ):
+        """
+        The href of a noarch artifact is pointed to the package built for
+        another architecture after the build, while its meta keeps the
+        checksum of the package it was built as. The checksum sent to the
+        sign node must be the one of the package the href points to.
+        """
         sign_key = multi_platform_sign_task["sign_key"]
         artifacts = multi_platform_sign_task["artifacts"]
-        legacy = artifacts[0]
-        legacy.meta = None
+        repointed = artifacts[1]
+        repointed.href = "test-binary-href-repointed"
         await async_session.commit()
         pulp_sha256 = "a" * 64
-
-        def get_rpm_packages_info(missing):
-            assert [artifact.id for artifact in missing] == [legacy.id]
-            return {legacy.href: {"sha256": pulp_sha256}}
-
-        monkeypatch.setattr(
-            "alws.crud.sign_task.get_rpm_packages_info",
-            get_rpm_packages_info,
-        )
+        pulp_checksums[repointed.href] = pulp_sha256
+        assert repointed.meta["sha256"] != pulp_sha256
 
         payload = await get_available_sign_task(
             async_session, [sign_key.keyid]
@@ -235,22 +261,39 @@ class TestGetAvailableSignTask:
             package["id"]: package["checksum"]
             for package in payload["packages"]
         }
-        assert checksums[legacy.id] == pulp_sha256
+        assert checksums[repointed.id] == pulp_sha256
+
+    async def test_checksum_is_taken_from_pulp_without_build_meta(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        pulp_checksums,
+    ):
+        sign_key = multi_platform_sign_task["sign_key"]
+        legacy = multi_platform_sign_task["artifacts"][0]
+        legacy.meta = None
+        await async_session.commit()
+
+        payload = await get_available_sign_task(
+            async_session, [sign_key.keyid]
+        )
+
+        checksums = {
+            package["id"]: package["checksum"]
+            for package in payload["packages"]
+        }
+        assert checksums[legacy.id] == pulp_checksums[legacy.href]
 
     async def test_task_without_checksum_is_not_handed_out(
         self,
         async_session: AsyncSession,
         multi_platform_sign_task,
-        monkeypatch,
+        pulp_checksums,
     ):
         sign_key = multi_platform_sign_task["sign_key"]
         sign_task = multi_platform_sign_task["sign_task"]
-        multi_platform_sign_task["artifacts"][0].meta = None
-        await async_session.commit()
-        monkeypatch.setattr(
-            "alws.crud.sign_task.get_rpm_packages_info",
-            lambda missing: {},
-        )
+        missing = multi_platform_sign_task["artifacts"][0]
+        del pulp_checksums[missing.href]
 
         payload = await get_available_sign_task(
             async_session, [sign_key.keyid]
@@ -259,6 +302,7 @@ class TestGetAvailableSignTask:
         assert payload == {}
         await async_session.refresh(sign_task)
         assert sign_task.status == SignStatus.FAILED
+        assert missing.name in sign_task.error_message
 
 
 def _signed_packages(artifacts, fingerprint):
