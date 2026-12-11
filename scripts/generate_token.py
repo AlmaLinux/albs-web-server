@@ -15,7 +15,23 @@ from alws.models import User
 from alws.utils.fastapi_sqla_setup import setup_all
 
 
-def parse_args():
+def lifetime_days(value: str) -> int:
+    """
+    A token lifetime of at least one day: a lifetime of 0 would make a
+    token that never expires, a negative one a token expired already.
+    """
+    try:
+        days = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'not a number of days: {value}')
+    if days < 1:
+        raise argparse.ArgumentTypeError(
+            f'the lifetime must be at least 1 day, got {days}'
+        )
+    return days
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument(
         '-e',
@@ -50,9 +66,9 @@ def parse_args():
         '-d',
         '--lifetime-days',
         required=False,
-        type=int,
+        type=lifetime_days,
         default=365,
-        help='Days the token is valid for (default: 365)',
+        help='Days the token is valid for, at least 1 (default: 365)',
     )
     parser.add_argument(
         '-s',
@@ -62,7 +78,7 @@ def parse_args():
         default=None,
         help='JWT secret (default: the jwt_secret setting)',
     )
-    return parser.parse_args(sys.argv[1:])
+    return parser.parse_args(sys.argv[1:] if argv is None else argv)
 
 
 async def gen_token(
