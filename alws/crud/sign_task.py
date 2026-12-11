@@ -247,6 +247,7 @@ async def can_use_key_for_sync_sign(
 
 async def get_available_gen_key_task(
     db: AsyncSession,
+    claimed_by: typing.Optional[str] = None,
 ) -> typing.Optional[models.GenKeyTask]:
     gen_key_tasks = await db.execute(
         select(models.GenKeyTask)
@@ -256,16 +257,22 @@ async def get_available_gen_key_task(
                 models.Product.owner
             ),
         )
+        # Same queue pop as for sign tasks: the row lock makes the claim
+        # exclusive when two sign nodes poll at the same time, and SKIP
+        # LOCKED hands the second one the next task.
+        .order_by(models.GenKeyTask.id.asc())
+        .with_for_update(skip_locked=True, of=models.GenKeyTask)
+        .limit(1)
     )
     gen_key_task = gen_key_tasks.scalars().first()
-    if gen_key_task:
-        await db.execute(
-            update(models.GenKeyTask)
-            .where(models.GenKeyTask.id == gen_key_task.id)
-            .values(status=GenKeyStatus.IN_PROGRESS)
-        )
-    if gen_key_task:
-        await db.refresh(gen_key_task)
+    if not gen_key_task:
+        return None
+    await db.execute(
+        update(models.GenKeyTask)
+        .where(models.GenKeyTask.id == gen_key_task.id)
+        .values(status=GenKeyStatus.IN_PROGRESS, claimed_by=claimed_by)
+    )
+    await db.refresh(gen_key_task)
     return gen_key_task
 
 

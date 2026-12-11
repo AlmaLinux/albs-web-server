@@ -3,7 +3,7 @@ import json
 import typing
 import uuid
 
-from fastapi import APIRouter, Depends, WebSocket, status
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, status
 from fastapi_sqla import AsyncSessionDependency
 from redis import asyncio as aioredis
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -170,8 +170,11 @@ async def iter_sync_sign_tasks(
 )
 async def get_avaiable_gen_key_task(
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(require_service),
 ):
-    gen_key_task = await sign_task.get_available_gen_key_task(db)
+    gen_key_task = await sign_task.get_available_gen_key_task(
+        db, claimed_by=get_token_id(user)
+    )
     if gen_key_task:
         return {
             'id': gen_key_task.id,
@@ -192,7 +195,17 @@ async def complete_gen_key_task(
     gen_key_task_id: int,
     payload: sign_schema.GenKeyTaskComplete,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(require_service),
 ):
+    gen_key_task = await sign_task.get_gen_key_task(db, gen_key_task_id)
+    if not gen_key_task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f'Gen key task with id "{gen_key_task_id}" is absent',
+        )
+    # The key ends up as the product's sign key, so only the node the
+    # task was handed out to may provide it
+    require_task_claim(gen_key_task.claimed_by, user)
     sign_key = await sign_task.complete_gen_key_task(
         gen_key_task_id=gen_key_task_id,
         payload=payload,

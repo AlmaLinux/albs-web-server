@@ -1464,6 +1464,12 @@ class GenKeyTask(Base):
         sqlalchemy.ForeignKey("products.id"),
         nullable=False,
     )
+    # ID of the service token the task was handed out to, see
+    # alws.auth.service_tokens. NULL when it was taken with a token that
+    # has no ID.
+    claimed_by: Mapped[Optional[str]] = mapped_column(
+        sqlalchemy.Text, nullable=True
+    )
 
 
 class SignTask(TimeMixin, Base):

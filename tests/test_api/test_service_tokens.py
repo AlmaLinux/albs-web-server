@@ -3,6 +3,7 @@ import uuid
 
 import httpx
 import jwt
+from fastapi_sqla import open_async_session
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,7 +14,8 @@ from alws.auth.service_tokens import (
     revoke_service_token,
 )
 from alws.config import settings
-from alws.constants import SignStatus
+from alws.constants import GenKeyStatus, SignStatus
+from alws.dependencies import get_async_db_key
 from alws.utils import jwt_utils
 from tests.constants import ADMIN_USER_ID
 from tests.mock_classes import BaseAsyncTestCase
@@ -238,3 +240,151 @@ class TestServiceTokens(BaseAsyncTestCase):
             )
         ).scalar_one()
         assert ts is None
+
+    async def test_gen_key_task_completed_only_by_its_node(
+        self,
+        monkeypatch,
+        async_session: AsyncSession,
+        user_product: models.Product,
+    ):
+        async def sign_key_repo(*args, **kwargs):
+            return 'sign-key-repo', 'http://pulp/sign-key-repo/', '/repo/'
+
+        async def get_files(*args, **kwargs):
+            return [{'relative_path': 'key.asc'}]
+
+        monkeypatch.setattr(
+            'alws.crud.sign_task.create_product_sign_key_repo',
+            sign_key_repo,
+        )
+        monkeypatch.setattr(
+            'alws.crud.sign_task.PulpClient.get_files',
+            get_files,
+        )
+        token_a, token_a_id = await new_token(async_session, 'gen-key-a')
+        token_b, _ = await new_token(async_session, 'gen-key-b')
+        task = models.GenKeyTask(
+            product_id=user_product.id,
+            status=GenKeyStatus.IN_PROGRESS,
+            claimed_by=token_a_id,
+        )
+        async_session.add(task)
+        await async_session.commit()
+        keyid = uuid.uuid4().hex[:16].upper()
+        payload = {
+            'success': True,
+            'sign_key_href': '/artifacts/key/',
+            'key_name': 'gen-key-test',
+            'key_id': keyid,
+            'fingerprint': keyid * 2,
+            'file_name': 'key.asc',
+        }
+        endpoint = f'/api/v1/sign-tasks/community/{task.id}/complete/'
+        try:
+            for token in (token_b, self.token):
+                response = await call('post', endpoint, token, payload)
+                assert response.status_code == 403, response.text
+            response = await call('post', endpoint, token_a, payload)
+            assert response.status_code == 200, response.text
+            assert response.json()['keyid'] == keyid
+            await async_session.refresh(task)
+            assert task.status == GenKeyStatus.COMPLETED
+        finally:
+            sign_keys = (
+                await async_session.execute(
+                    select(models.SignKey).where(models.SignKey.keyid == keyid)
+                )
+            ).scalars()
+            for sign_key in sign_keys:
+                await async_session.delete(sign_key)
+            await async_session.execute(
+                delete(models.GenKeyTask).where(
+                    models.GenKeyTask.id == task.id
+                )
+            )
+            await async_session.commit()
+
+    async def test_gen_key_task_handed_out_once(
+        self,
+        async_session: AsyncSession,
+        user_product: models.Product,
+    ):
+        token_a, token_a_id = await new_token(async_session, 'gen-key-c')
+        token_b, token_b_id = await new_token(async_session, 'gen-key-d')
+        tasks = [
+            models.GenKeyTask(
+                product_id=user_product.id,
+                status=GenKeyStatus.IDLE,
+            )
+            for _ in range(2)
+        ]
+        async_session.add_all(tasks)
+        await async_session.commit()
+        endpoint = '/api/v1/sign-tasks/community/get_gen_sign_key_task/'
+        try:
+            taken = {}
+            for token, token_id in (
+                (token_a, token_a_id),
+                (token_b, token_b_id),
+            ):
+                response = await call('post', endpoint, token)
+                assert response.status_code == 200, response.text
+                task_id = response.json()['id']
+                assert task_id not in taken
+                taken[task_id] = token_id
+            for task_id, token_id in taken.items():
+                claimed_by = (
+                    await async_session.execute(
+                        select(models.GenKeyTask.claimed_by).where(
+                            models.GenKeyTask.id == task_id
+                        )
+                    )
+                ).scalar_one()
+                assert claimed_by == token_id
+        finally:
+            await async_session.execute(
+                delete(models.GenKeyTask).where(
+                    models.GenKeyTask.id.in_([task.id for task in tasks])
+                )
+            )
+            await async_session.commit()
+
+    async def test_gen_key_task_locked_by_another_node_is_skipped(
+        self,
+        async_session: AsyncSession,
+        user_product: models.Product,
+    ):
+        token, _ = await new_token(async_session, 'gen-key-e')
+        tasks = [
+            models.GenKeyTask(
+                product_id=user_product.id,
+                status=GenKeyStatus.IDLE,
+            )
+            for _ in range(2)
+        ]
+        async_session.add_all(tasks)
+        await async_session.commit()
+        endpoint = '/api/v1/sign-tasks/community/get_gen_sign_key_task/'
+        try:
+            # Another node is in the middle of taking the first idle task
+            async with open_async_session(get_async_db_key()) as other:
+                locked_id = (
+                    await other.execute(
+                        select(models.GenKeyTask.id)
+                        .where(models.GenKeyTask.status == GenKeyStatus.IDLE)
+                        .order_by(models.GenKeyTask.id.asc())
+                        .with_for_update()
+                        .limit(1)
+                    )
+                ).scalar_one()
+                response = await call('post', endpoint, token)
+                assert response.status_code == 200, response.text
+                assert response.json()['id'] != locked_id
+                await other.rollback()
+        finally:
+            await async_session.execute(
+                delete(models.GenKeyTask).where(
+                    models.GenKeyTask.id.in_([task.id for task in tasks])
+                )
+            )
+            await async_session.commit()
