@@ -45,9 +45,18 @@ async def add_repos_to_product(
     product: models.Product,
     owner: models.User,
     platforms: List[models.Platform],
+    product_repos: List[models.Repository],
 ):
     repos_to_insert = []
     repo_tasks = []
+    # Repositories of products created before the product ID was part
+    # of the names keep the names they have
+    rpm_repos = [repo for repo in product_repos if repo.type != 'sign_key']
+    legacy_names = any(
+        not repo.name.startswith(f'{product.id}-') for repo in rpm_repos
+    )
+    product_id = None if legacy_names else product.id
+    product_repo_hrefs = {repo.pulp_href for repo in product_repos}
 
     for platform in platforms:
         platform_name = platform.name.lower()
@@ -59,6 +68,8 @@ async def add_repos_to_product(
                 platform_name,
                 arch,
                 is_debug,
+                product_id=product_id,
+                product_repo_hrefs=product_repo_hrefs,
             )
             for arch in platform.arch_list
             for is_debug in (True, False)
@@ -71,6 +82,8 @@ async def add_repos_to_product(
                 platform_name,
                 'src',
                 False,
+                product_id=product_id,
+                product_repo_hrefs=product_repo_hrefs,
             )
         )
     task_results = await asyncio.gather(*repo_tasks)
@@ -144,11 +157,16 @@ async def create_product(
         .all()
     )
 
+    product.repositories = []
+    # the product ID is a part of the repository names
+    db.add(product)
+    await db.flush()
     repos = await add_repos_to_product(
         pulp_client=pulp_client,
         product=product,
         owner=owner,
         platforms=product.platforms,
+        product_repos=[],
     )
     items_to_insert.extend(repos)
     product.repositories.extend(repos)
@@ -156,7 +174,7 @@ async def create_product(
     # Create sign key repository if a product is community
     if payload.is_community:
         repo_name, repo_url, repo_href = await create_product_sign_key_repo(
-            pulp_client, owner.username, product.name
+            pulp_client, owner.username, product.name, product_id=product.id
         )
         repo = models.Repository(
             name=repo_name,
@@ -321,32 +339,35 @@ async def remove_product(
     # string (e.g. "user-almalinux" and "user-almalinux-extras"), that's why
     # the search results are matched against the product repositories
     # by their exact name below
-    name_prefix = f"{db_product.pulp_base_distro_name}-"
+    # repositories created since the product ID is a part of their names
+    # start with it
+    name_prefixes = (
+        f"{db_product.pulp_base_distro_name}-",
+        f"{db_product.id}-{db_product.pulp_base_distro_name}-",
+    )
     # a community product keeps its sign key in a file repository,
     # the rest of the product repositories are RPM ones
-    (
-        rpm_repos,
-        file_repos,
-        rpm_distros,
-        file_distros,
-    ) = await asyncio.gather(
-        pulp_client.get_rpm_repositories(
-            include_fields=["pulp_href", "name"],
-            **{"name__startswith": name_prefix},
-        ),
-        pulp_client.get_file_repositories(
-            include_fields=["pulp_href", "name"],
-            **{"name__startswith": name_prefix},
-        ),
-        pulp_client.get_rpm_distros(
-            include_fields=["pulp_href", "name", "repository"],
-            **{"name__startswith": name_prefix},
-        ),
-        pulp_client.get_file_distros(
-            include_fields=["pulp_href", "name", "repository"],
-            **{"name__startswith": name_prefix},
-        ),
-    )
+    search_results = await asyncio.gather(*(
+        search(include_fields=fields, **{"name__startswith": name_prefix})
+        for name_prefix in name_prefixes
+        for search, fields in (
+            (pulp_client.get_rpm_repositories, ["pulp_href", "name"]),
+            (pulp_client.get_file_repositories, ["pulp_href", "name"]),
+            (
+                pulp_client.get_rpm_distros,
+                ["pulp_href", "name", "repository"],
+            ),
+            (
+                pulp_client.get_file_distros,
+                ["pulp_href", "name", "repository"],
+            ),
+        )
+    ))
+    rpm_repos, file_repos, rpm_distros, file_distros = [], [], [], []
+    for index, result in enumerate(search_results):
+        (rpm_repos, file_repos, rpm_distros, file_distros)[index % 4].extend(
+            result
+        )
     # some repos from db can be absent in pulp or have an outdated href
     # in case if you reset pulp db, but didn't reset non-pulp db,
     # so pulp is the source of truth for what has to be deleted
@@ -483,6 +504,7 @@ async def add_platform_to_product(
         owner=db_product.owner,
         product=db_product,
         platforms=db_platforms,
+        product_repos=db_product.repositories,
     )
     existing_repo_names = {repo.name for repo in db_product.repositories}
     new_repos = [

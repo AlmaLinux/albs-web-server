@@ -498,6 +498,7 @@ async def complete_gen_key_task(
             pulp_client=pulp_client,
             owner_name=gen_key_task.product.owner.username,
             product_name=gen_key_task.product.name,
+            product_id=gen_key_task.product.id,
         )
         sign_key_repo = models.Repository(
             name=repo_name,
