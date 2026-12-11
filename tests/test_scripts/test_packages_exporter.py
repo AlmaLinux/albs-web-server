@@ -753,6 +753,17 @@ class TestErrataPagesCache:
         generated, _ = self._generate(tmp_path, errata)
         assert generated == 1
 
+    def test_erratum_with_invalid_id_is_skipped(self, tmp_path):
+        errata = [
+            _make_erratum("../../ALSA-2024:0001"),
+            _make_erratum("ALSA-2024:0002"),
+        ]
+        generated, html_path = self._generate(tmp_path, errata)
+        assert generated == 1
+        assert [p.name for p in html_path.iterdir()] == ["ALSA-2024-0002.html"]
+        assert not list(tmp_path.glob("*.html"))
+        assert not list(tmp_path.parent.glob("ALSA-2024-0001.html"))
+
     def test_pages_of_other_platforms_are_not_mixed(self, tmp_path):
         errata = [_make_erratum("ALSA-2024:0001")]
         self._generate(tmp_path, errata)

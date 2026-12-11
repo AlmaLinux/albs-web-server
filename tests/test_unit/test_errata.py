@@ -11,6 +11,8 @@ from alws.utils.errata import (
     debrand_id,
     debrand_reference,
     dump_errata_to_html,
+    errata_page_file_name,
+    generate_errata_page,
     is_errata_package_matched,
     render_copyright,
 )
@@ -520,3 +522,34 @@ class TestErrataPage:
         assert "CVE-2024-0002" in page
         assert '"onclick="' not in page
         assert "http://example.com/a&#34;onclick=&#34;x" in page
+
+
+@pytest.mark.parametrize(
+    "updateinfo_id, file_name",
+    [
+        ("ALSA-2024:1234", "ALSA-2024-1234.html"),
+        ("ALBA-2024:A001", "ALBA-2024-A001.html"),
+        ("ALEA-2026:107608", "ALEA-2026-107608.html"),
+    ],
+)
+def test_errata_page_file_name(updateinfo_id: str, file_name: str):
+    assert errata_page_file_name(make_erratum(updateinfo_id)) == file_name
+
+
+@pytest.mark.parametrize(
+    "updateinfo_id",
+    [
+        "../ALSA-2024:1234",
+        "ALSA-2024:1234/../../x",
+        "/tmp/ALSA-2024:1234",
+        "..",
+        "ALSA-2024:1234\\..\\x",
+        "",
+    ],
+)
+def test_errata_page_outside_errata_dir_is_rejected(tmp_path, updateinfo_id):
+    errata_dir = tmp_path / "html"
+    errata_dir.mkdir()
+    with pytest.raises(ValueError):
+        generate_errata_page(make_erratum(updateinfo_id), str(errata_dir))
+    assert [p for p in tmp_path.rglob("*") if p != errata_dir] == []

@@ -983,7 +983,15 @@ def generate_errata_pages(
         # from the same records after the pages: keep the order the same
         # whether the page is written or reused
         record["pkglist"]["packages"].sort(key=lambda x: x["arch"])
-        page_path = os.path.join(html_path, errata_page_file_name(record))
+        try:
+            page_name = errata_page_file_name(record)
+        except ValueError:
+            exporter.logger.warning(
+                "Skipping the HTML page of erratum %r: invalid id",
+                record.get("updateinfo_id"),
+            )
+            continue
+        page_path = os.path.join(html_path, page_name)
         fingerprint = page_cache.fingerprint(record)
         if not page_cache.is_current(page_path, fingerprint):
             generate_errata_page(record, html_path)

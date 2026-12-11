@@ -463,8 +463,23 @@ def _errata_page_template() -> jinja2.Template:
     return env.from_string(errata_page_template_source())
 
 
+# ALSA-2024:1234, ALBA-2024:A001, ALEA-2025:107608, ...
+ERRATA_PAGE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
+
+
 def errata_page_file_name(errata) -> str:
-    return "{0}.html".format(errata["updateinfo_id"].replace(":", "-"))
+    """
+    Return the name of the HTML page of an erratum.
+
+    Raises ValueError if the erratum id cannot be used as a file name,
+    for example if it contains a path separator.
+    """
+    updateinfo_id = errata["updateinfo_id"]
+    if not isinstance(updateinfo_id, str) or not ERRATA_PAGE_ID_RE.fullmatch(
+        updateinfo_id
+    ):
+        raise ValueError(f"Invalid erratum id: {updateinfo_id!r}")
+    return "{0}.html".format(updateinfo_id.replace(":", "-"))
 
 
 def dump_errata_to_html(errata):
