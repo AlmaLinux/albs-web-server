@@ -16,7 +16,9 @@ from alws.auth.transport import (
 )
 from alws.auth.backend import CookieBackend
 from alws.constants import ReleaseStatus
+from alws.crud.products import create_product as crud_create_product
 from alws.crud.teams import create_team, get_team_role_name
+from alws.errors import ProductError
 from alws.perms.roles import Observer
 from alws.routers.products import _check_product_create
 from alws.schemas.product_schema import ProductCreate
@@ -183,6 +185,24 @@ class TestProductCreatePermission(BaseAsyncTestCase):
             .scalars()
             .first()
         )
+
+
+    async def test_product_does_not_take_over_a_foreign_team(
+        self, async_session: AsyncSession
+    ):
+        # The team named after the product belongs to someone else: even a
+        # superuser creating the product doesn't hand it that team
+        await create_team(
+            async_session,
+            TeamCreate(team_name='perm-squat_team', user_id=CUSTOM_USER_ID),
+        )
+        await async_session.commit()
+        with pytest.raises(ProductError):
+            await crud_create_product(
+                async_session,
+                self.payload('perm-squat', ADMIN_USER_ID),
+            )
+        await async_session.rollback()
 
 
 class TestTeamCreatePermission(BaseAsyncTestCase):

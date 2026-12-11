@@ -121,6 +121,12 @@ async def create_product(
     teams = await get_teams(db, name=team_name)
     if teams:
         team, *_ = teams
+        # The team named after the product gets to manage it: a team
+        # someone else created beforehand is not taken over
+        if team.owner_id != payload.owner_id:
+            raise ProductError(
+                f'Team {team_name} exists already and belongs to another user'
+            )
     else:
         team_payload = TeamCreate(team_name=team_name, user_id=payload.owner_id)
         team = await create_team(db, team_payload, flush=True)
