@@ -1,4 +1,5 @@
 import copy
+import datetime
 import functools
 import itertools
 import os
@@ -109,6 +110,21 @@ def get_verbose_errata_title(title: str, severity: str) -> str:
     ) and capitalized_severity not in ("", "None"):
         title = f"{capitalized_severity}: {title}"
     return title
+
+
+COPYRIGHT_YEAR_RE = re.compile(r"\{\{\s*year\s*\}\}")
+
+
+def render_copyright(copyright: str) -> str:
+    """
+    Fill in the current year in the copyright of a platform.
+
+    The copyright is not rendered as a template: `{{ year }}` is the only
+    placeholder it supports, and any other text is kept as it is.
+    """
+    return COPYRIGHT_YEAR_RE.sub(
+        str(datetime.datetime.utcnow().year), copyright
+    )
 
 
 def debrand_id(rec_id: str) -> str:

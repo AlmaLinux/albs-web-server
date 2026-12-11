@@ -1,3 +1,4 @@
+import datetime
 from contextlib import nullcontext as does_not_raise
 
 import pytest
@@ -10,6 +11,7 @@ from alws.utils.errata import (
     debrand_id,
     debrand_reference,
     is_errata_package_matched,
+    render_copyright,
 )
 
 
@@ -404,3 +406,33 @@ def test_is_errata_package_matched(package, expected):
         arch="x86_64",
     )
     assert is_errata_package_matched(errata_package, package) is expected
+
+
+@pytest.mark.parametrize(
+    "copyright, expected",
+    [
+        pytest.param(
+            "Copyright {{ year }} AlmaLinux OS",
+            "Copyright {year} AlmaLinux OS",
+            id="year",
+        ),
+        pytest.param(
+            "Copyright {{year}} AlmaLinux OS",
+            "Copyright {year} AlmaLinux OS",
+            id="year_no_spaces",
+        ),
+        pytest.param(
+            "Copyright AlmaLinux OS",
+            "Copyright AlmaLinux OS",
+            id="no_placeholder",
+        ),
+        pytest.param(
+            "Copyright {{ ''.__class__ }} {% for x in y %}{% endfor %}",
+            "Copyright {{ ''.__class__ }} {% for x in y %}{% endfor %}",
+            id="not_a_template",
+        ),
+    ],
+)
+def test_render_copyright(copyright: str, expected: str):
+    year = str(datetime.datetime.utcnow().year)
+    assert render_copyright(copyright) == expected.replace("{year}", year)
