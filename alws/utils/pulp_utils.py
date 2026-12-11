@@ -323,9 +323,10 @@ async def get_rpm_package_hrefs(
     version: typing.Optional[str] = None,
     release: typing.Optional[str] = None,
     arch: typing.Optional[str] = None,
+    limit: typing.Optional[int] = None,
 ) -> typing.List[str]:
     """
-    hrefs of the RPM packages with the given NEVRA fields.
+    hrefs of the RPM packages with the given NEVRA fields, at most `limit`.
 
     The same as listing pulp/api/v3/content/rpm/packages/ with these
     filters: exact matches, and empty values don't filter.
@@ -344,14 +345,17 @@ async def get_rpm_package_hrefs(
     package_ids = (
         (
             await pulp_db.execute(
-                select(RpmPackage.content_ptr_id).where(*conditions)
+                select(RpmPackage.content_ptr_id)
+                .where(*conditions)
+                .limit(limit)
             )
         )
         .scalars()
         .all()
     )
+    # the same as RpmPackage.pulp_href, without an ORM object per package
     return [
-        RpmPackage(content_ptr_id=package_id).pulp_href
+        f"/pulp/api/v3/content/rpm/packages/{package_id}/"
         for package_id in package_ids
     ]
 

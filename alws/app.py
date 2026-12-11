@@ -3,6 +3,8 @@ import logging
 
 from fastapi import FastAPI
 from fastapi_sqla import setup as fastapi_sqla_setup
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 from starlette.middleware.exceptions import ExceptionMiddleware
 
 from alws import routers
@@ -29,6 +31,23 @@ AUTH_PREFIX = APP_PREFIX + '/auth'
 AUTH_TAG = 'auth'
 
 sentry_init()
+
+
+# fastapi-sqla creates the engines from the environment, which has no way
+# to pass connect_args, so give every connection of this process (and only
+# of this process, see Settings.api_db_statement_timeout) a
+# statement_timeout as a startup parameter
+@event.listens_for(Engine, 'do_connect')
+def set_statement_timeout(dialect, conn_rec, cargs, cparams):
+    timeout = settings.api_db_statement_timeout
+    if not timeout or dialect.name != 'postgresql':
+        return
+    if dialect.driver == 'asyncpg':
+        server_settings = cparams.setdefault('server_settings', {})
+        server_settings['statement_timeout'] = f'{timeout}s'
+    elif dialect.driver == 'psycopg2':
+        options = cparams.get('options', '')
+        cparams['options'] = f'{options} -c statement_timeout={timeout}s'
 
 
 # Unless explicitly enabled (dev/local), disable Swagger UI "Try it out" so that
