@@ -117,8 +117,9 @@ app.include_router(
     prefix=AUTH_PREFIX + '/associate/almalinux',
     tags=[AUTH_TAG],
 )
-app.include_router(
-    AuthRoutes.get_auth_router(BearerBackend),
-    prefix=AUTH_PREFIX,
-    tags=[AUTH_TAG],
-)
+if settings.password_login_enabled:
+    app.include_router(
+        AuthRoutes.get_auth_router(BearerBackend),
+        prefix=AUTH_PREFIX,
+        tags=[AUTH_TAG],
+    )
