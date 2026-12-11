@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from alws import models
 from alws.constants import ErrataReleaseStatus
 from alws.crud.errata import ERRATA_RECORDS_PER_PAGE, create_errata_record
+from alws.utils.pulp_client import PulpClient
 from tests.mock_classes import BaseAsyncTestCase
 
 
@@ -38,19 +39,6 @@ class TestErrataEndpoints(BaseAsyncTestCase):
         )
         message = f"Cannot create record:\n{response.text}"
         assert response.status_code == self.status_codes.HTTP_200_OK, message
-
-    async def test_get_updateinfo_xml(
-        self,
-        list_updateinfo_records,
-    ):
-        response = await self.make_request(
-            "get",
-            "/api/v1/errata/ALSA-2023:1068/updateinfo/",
-        )
-        assert (
-            response.status_code == self.status_codes.HTTP_200_OK
-            and "xml version" in response.text
-        ), f"Cannot get updateinfo.xml:\n{response.text}"
 
     async def test_list_errata_all_records(
         self,
@@ -272,3 +260,146 @@ class TestErrataQueryPagination(BaseAsyncTestCase):
         payload = response.json()
         assert len(payload["records"]) == ERRATA_RECORDS_PER_PAGE
         assert payload["current_page"] == 1
+
+
+@pytest.mark.usefixtures("base_platform")
+class TestErrataUpdateinfo(BaseAsyncTestCase):
+    """GET /errata/{id}/updateinfo/ is public and queries Pulp as admin.
+
+    Only a single, well-formed advisory ID that exists in ALBS may reach
+    Pulp; everything else must be answered without a Pulp call.
+    """
+
+    RECORD_ID = "ALSA-2023:1068"
+
+    @pytest.fixture
+    async def updateinfo_platform_id(self, async_session: AsyncSession):
+        platform = models.Platform(
+            name=f"errata-updateinfo-{uuid.uuid4().hex[:8]}",
+            type="rpm",
+            distr_type="rhel",
+            distr_version="9",
+            test_dist_name="almalinux",
+            arch_list=["x86_64"],
+            data={},
+            modularity={},
+        )
+        async_session.add(platform)
+        await async_session.flush()
+        async_session.add(
+            models.NewErrataRecord(
+                id=self.RECORD_ID,
+                platform_id=platform.id,
+                release_status=ErrataReleaseStatus.RELEASED,
+                issued_date=datetime.datetime(2023, 1, 1),
+                updated_date=datetime.datetime(2023, 1, 1),
+                original_description="description",
+                original_title="title",
+                contact_mail="packager@almalinux.org",
+                severity="Important",
+                rights="Copyright",
+            )
+        )
+        await async_session.commit()
+        return platform.id
+
+    @pytest.fixture
+    def pulp_calls(self, monkeypatch, pulp_updateinfos):
+        calls = []
+
+        async def func(*args, **kwargs):
+            calls.append(kwargs)
+            return pulp_updateinfos
+
+        monkeypatch.setattr(PulpClient, "list_updateinfo_records", func)
+        return calls
+
+    async def test_get_updateinfo_xml(self, updateinfo_platform_id, pulp_calls):
+        response = await self.make_request(
+            "get",
+            f"/api/v1/errata/{self.RECORD_ID}/updateinfo/",
+        )
+        assert (
+            response.status_code == self.status_codes.HTTP_200_OK
+            and "xml version" in response.text
+        ), f"Cannot get updateinfo.xml:\n{response.text}"
+        assert pulp_calls == [{"id__in": [self.RECORD_ID]}]
+
+    async def test_get_updateinfo_xml_for_platform(
+        self,
+        updateinfo_platform_id,
+        pulp_calls,
+    ):
+        await self.make_request(
+            "get",
+            f"/api/v1/errata/{self.RECORD_ID}/updateinfo/"
+            f"?platform_id={updateinfo_platform_id}",
+        )
+        assert pulp_calls == [{"id__in": [self.RECORD_ID]}]
+
+    @pytest.mark.parametrize(
+        "record_id",
+        [
+            "ALSA-2023:1068,ALSA-2022:7822",
+            "ALSA-2023:1068%2CALSA-2022:7822",
+            "ALSA-2023:1068%20",
+            "ALSA-2023:1068%0A",
+            "RHSA-2023:1068",
+            "ALSA-2023:",
+            "foo",
+        ],
+    )
+    async def test_malformed_id_is_rejected(
+        self,
+        updateinfo_platform_id,
+        pulp_calls,
+        record_id,
+    ):
+        response = await self.make_request(
+            "get",
+            f"/api/v1/errata/{record_id}/updateinfo/",
+        )
+        assert (
+            response.status_code
+            == self.status_codes.HTTP_422_UNPROCESSABLE_ENTITY
+        ), response.text
+        assert not pulp_calls
+
+    @pytest.mark.parametrize(
+        "record_id",
+        [
+            "ALSA-2099:0001",
+            "ALSA-2026:A015",
+            "ALBA-2024:10137",
+            "ALEA-2024:1234",
+        ],
+    )
+    async def test_unknown_id_does_not_reach_pulp(
+        self,
+        updateinfo_platform_id,
+        pulp_calls,
+        record_id,
+    ):
+        response = await self.make_request(
+            "get",
+            f"/api/v1/errata/{record_id}/updateinfo/",
+        )
+        assert (
+            response.status_code == self.status_codes.HTTP_404_NOT_FOUND
+        ), response.text
+        assert not pulp_calls
+
+    async def test_other_platform_does_not_reach_pulp(
+        self,
+        updateinfo_platform_id,
+        pulp_calls,
+    ):
+        response = await self.make_request(
+            "get",
+            f"/api/v1/errata/{self.RECORD_ID}/updateinfo/"
+            f"?platform_id={updateinfo_platform_id + 1000}",
+        )
+        assert (
+            response.status_code == self.status_codes.HTTP_404_NOT_FOUND
+        ), response.text
+        assert not pulp_calls

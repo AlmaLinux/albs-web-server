@@ -2741,6 +2741,15 @@ async def get_updateinfo_xml_from_pulp(
     record_id: str,
     platform_id: Optional[int],
 ) -> Optional[str]:
+    # Only ask Pulp about advisories that ALBS knows about
+    query = select(models.NewErrataRecord.id).where(
+        models.NewErrataRecord.id == record_id
+    )
+    if platform_id:
+        query = query.where(models.NewErrataRecord.platform_id == platform_id)
+    if (await db.execute(query.limit(1))).scalar() is None:
+        return
+
     pulp_client = PulpClient(
         settings.pulp_host,
         settings.pulp_user,
