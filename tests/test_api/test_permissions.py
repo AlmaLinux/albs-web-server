@@ -14,6 +14,7 @@ from alws.config import settings
 from alws.crud import user as user_crud
 from alws.crud.teams import create_team, get_team_role_name
 from alws.perms.dependencies import is_service_websocket
+from alws.perms.enforcement import RequestPathMiddleware, deny
 from alws.perms.roles import ErrataAdmin, PlatformAdmin, Service
 from alws.schemas.team_schema import TeamCreate
 from scripts import permissions_impact_report
@@ -404,6 +405,33 @@ class TestReportOnlyMode(BaseAsyncTestCase):
         assert records == [
             'permission check would deny: check=act_as_service '
             f'user_id={CUSTOM_USER_ID} request=POST /api/v1/build_node/ping'
+        ]
+
+    async def test_logged_path_is_escaped(self, monkeypatch, caplog):
+        monkeypatch.setattr(settings, 'permissions_enforce', False)
+
+        async def app(scope, receive, send):
+            deny('', check='test', user_id=1)
+
+        middleware = RequestPathMiddleware(app)
+        with caplog.at_level(logging.WARNING, logger='alws.permissions'):
+            await middleware(
+                {
+                    'type': 'http',
+                    'method': 'GET',
+                    'path': '/api/v1/x\nforged line\\',
+                },
+                None,
+                None,
+            )
+        records = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == 'alws.permissions'
+        ]
+        assert records == [
+            'permission check would deny: check=test user_id=1 '
+            'request=GET /api/v1/x\\nforged line\\\\'
         ]
 
     async def test_role_assignment_stays_enforced(
