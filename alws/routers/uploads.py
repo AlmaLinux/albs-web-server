@@ -33,7 +33,13 @@ async def upload_repometada(
 ):
     msg = ""
     user = await user_crud.get_user(session, user_id=user.id)
-    uploader = MetadataUploader(session, repository)
+    # modules and module defaults shared with other repositories, such as
+    # the production ones, may only be fixed in place by superusers
+    uploader = MetadataUploader(
+        session,
+        repository,
+        can_change_shared_content=user.is_superuser,
+    )
     repo_product = await products_crud.get_repo_product(session, repository)
     if not repo_product:
         return {"error": f"couldn't find a product or build repository {repository}"}

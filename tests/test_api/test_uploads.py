@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from alws.models import BuildTask
+from alws.routers import uploads as uploads_router
 from alws.utils.modularity import IndexWrapper
 from tests.mock_classes import BaseAsyncTestCase
 
@@ -37,6 +38,34 @@ class TestUploadsEndpoints(BaseAsyncTestCase):
         )
         message = f"Cannot upload module template:\n{response.text}"
         assert response.status_code == self.status_codes.HTTP_200_OK, message
+
+    async def test_superuser_upload_may_change_shared_content(
+        self,
+        modules_yaml: bytes,
+        product_with_repo,
+        monkeypatch,
+    ):
+        created = []
+        uploader_class = uploads_router.MetadataUploader
+
+        def make_uploader(*args, **kwargs):
+            uploader = uploader_class(*args, **kwargs)
+            created.append(uploader)
+            return uploader
+
+        monkeypatch.setattr(uploads_router, "MetadataUploader", make_uploader)
+
+        response = await self.make_request(
+            "post",
+            "/api/v1/uploads/upload_repometada/",
+            files={"modules": modules_yaml},
+            data={"repository": "almalinux-8-appstream-x86_64"},
+        )
+
+        message = f"Cannot upload module template:\n{response.text}"
+        assert response.status_code == self.status_codes.HTTP_200_OK, message
+        assert len(created) == 1
+        assert created[0].can_change_shared_content is True
 
     async def test_module_upload_build_repo(
         self,

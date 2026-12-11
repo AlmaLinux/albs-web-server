@@ -31,7 +31,18 @@ from alws.utils.pulp_utils import (
 
 
 class MetadataUploader:
-    def __init__(self, session: AsyncSession, repo_name: str):
+    def __init__(
+        self,
+        session: AsyncSession,
+        repo_name: str,
+        can_change_shared_content: bool = False,
+    ):
+        """
+        Modules and module defaults in Pulp are shared by every
+        repository that contains them. Unless can_change_shared_content
+        is set, the uploader refuses to change the ones that another
+        repository contains.
+        """
         self.pulp = PulpClient(
             settings.pulp_host,
             settings.pulp_user,
@@ -39,6 +50,34 @@ class MetadataUploader:
         )
         self.session = session
         self.repo_name = repo_name
+        self.can_change_shared_content = can_change_shared_content
+
+    def check_shared_content_change(
+        self,
+        description: str,
+        other_repos: typing.List[str],
+        hint: str = "",
+    ):
+        """
+        Rejects a change of Pulp content that the given other repositories
+        contain, unless the uploader may change shared content.
+        """
+        if not other_repos:
+            return
+        if self.can_change_shared_content:
+            logging.warning(
+                "%s is changed from %s, the change also applies to %s",
+                description,
+                self.repo_name,
+                ", ".join(other_repos),
+            )
+            return
+        raise UploadError(
+            f"{description} already exists in other repositories "
+            f"({', '.join(other_repos)}) with different metadata, it "
+            f"cannot be changed from {self.repo_name}.{hint}",
+            status=status.HTTP_409_CONFLICT,
+        )
 
     async def upload_comps(
         self,
@@ -67,7 +106,8 @@ class MetadataUploader:
     ) -> typing.List[str]:
         """
         Returns the names of the repositories, other than the given one,
-        that contain the content in any of their versions.
+        whose latest version contains the content. Repositories the
+        content was removed from do not count.
         """
         query = (
             select(CoreRepository.name)
@@ -75,7 +115,10 @@ class MetadataUploader:
                 CoreRepositoryContent,
                 CoreRepositoryContent.repository_id == CoreRepository.pulp_id,
             )
-            .where(CoreRepositoryContent.content_id == content_id)
+            .where(
+                CoreRepositoryContent.content_id == content_id,
+                CoreRepositoryContent.version_removed_id.is_(None),
+            )
             .distinct()
         )
         if repo_href:
@@ -151,14 +194,11 @@ class MetadataUploader:
         other_repos = self.get_other_content_repos(
             pulp_session, pulp_defaults.content_ptr_id, repo_href
         )
-        if other_repos:
-            raise UploadError(
-                f"Defaults of module {module.name}:{module.stream} already "
-                f"exist in other repositories ({', '.join(other_repos)}) "
-                f"with different metadata, they cannot be changed from "
-                f"{self.repo_name}.",
-                status=status.HTTP_409_CONFLICT,
-            )
+        self.check_shared_content_change(
+            f"Modulemd-defaults document of module "
+            f"{module.name}:{module.stream}",
+            other_repos,
+        )
         if dry_run:
             logging.info("DRY_RUN: Updating existing module defaults in Pulp")
             return None
@@ -251,15 +291,14 @@ class MetadataUploader:
                     other_repos = self.get_other_content_repos(
                         pulp_session, pulp_module.content_ptr_id, repo_href
                     )
-                    if other_repos:
-                        raise UploadError(
-                            f"Module {pulp_module.nsvca} already exists in "
-                            f"other repositories ({', '.join(other_repos)}) "
-                            f"with different metadata, it cannot be changed "
-                            f"from {self.repo_name}. Upload it with a new "
-                            f"version or context instead.",
-                            status=status.HTTP_409_CONFLICT,
-                        )
+                    self.check_shared_content_change(
+                        f"Module {pulp_module.nsvca}",
+                        other_repos,
+                        hint=(
+                            " Upload it with a new version or context "
+                            "instead."
+                        ),
+                    )
                     if dry_run:
                         logging.info("DRY_RUN: Updating existing module in Pulp")
                     else:

@@ -115,18 +115,23 @@ def pulp_module():
             pulp_db.execute(text(f"DROP TABLE {table}"))
 
 
-def add_to_repo(module_id, repo_id):
+def add_to_repo(module_id, repo_id, removed=False):
+    """
+    Adds the content to a version of the repository and, if removed is
+    set, removes it from a later version.
+    """
     with open_session("pulp") as pulp_db:
         pulp_db.execute(
             text(
                 "INSERT INTO core_repositorycontent VALUES "
-                "(:id, :content_id, :repo_id, :version_id, NULL)"
+                "(:id, :content_id, :repo_id, :version_id, :removed_id)"
             ),
             {
                 "id": uuid.uuid4(),
                 "content_id": module_id,
                 "repo_id": repo_id,
                 "version_id": uuid.uuid4(),
+                "removed_id": uuid.uuid4() if removed else None,
             },
         )
 
@@ -189,8 +194,12 @@ def stored_defaults(defaults_id):
         ).scalar_one()
 
 
-def make_uploader(repo_name="target-repo"):
-    uploader = MetadataUploader(None, repo_name)
+def make_uploader(repo_name="target-repo", can_change_shared_content=False):
+    uploader = MetadataUploader(
+        None,
+        repo_name,
+        can_change_shared_content=can_change_shared_content,
+    )
     uploader.pulp = AsyncMock()
     return uploader
 
@@ -391,3 +400,75 @@ async def test_module_defaults_of_target_repository_only_are_updated(
     assert stored_defaults(defaults_id) != defaults_snippet
     assert "[common]" in stored_defaults(defaults_id)
     assert not uploader.pulp.mock_calls
+
+
+async def test_module_removed_from_other_repository_is_updated(pulp_module):
+    module_id, repo_ids, snippet = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    add_to_repo(module_id, repo_ids["other-product-repo"], removed=True)
+    uploader = make_uploader()
+    new_snippet, _ = render("Changed description")
+
+    await uploader.upload_rpm_modules(
+        module_content(description="Changed description"),
+        repo_href=repo_href(repo_ids["target-repo"]),
+    )
+
+    assert stored_snippet(module_id) == new_snippet
+
+
+async def test_module_defaults_removed_from_other_repository_are_updated(
+    pulp_module,
+):
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    defaults_id, defaults_snippet = add_defaults("minimal")
+    add_to_repo(defaults_id, repo_ids["target-repo"])
+    add_to_repo(defaults_id, repo_ids["other-product-repo"], removed=True)
+    uploader = make_uploader()
+
+    await uploader.upload_rpm_modules(
+        module_content(profile="common"),
+        repo_href=repo_href(repo_ids["target-repo"]),
+    )
+
+    assert "[common]" in stored_defaults(defaults_id)
+
+
+async def test_privileged_upload_changes_module_of_other_repository(
+    pulp_module,
+):
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    add_to_repo(module_id, repo_ids["other-product-repo"])
+    uploader = make_uploader(can_change_shared_content=True)
+    new_snippet, _ = render("Changed description")
+
+    _, module_hrefs, _ = await uploader.upload_rpm_modules(
+        module_content(description="Changed description"),
+        repo_href=repo_href(repo_ids["target-repo"]),
+    )
+
+    assert module_hrefs == [
+        f"/pulp/api/v3/content/rpm/modulemds/{module_id}/"
+    ]
+    assert stored_snippet(module_id) == new_snippet
+
+
+async def test_privileged_upload_changes_module_defaults_of_other_repository(
+    pulp_module,
+):
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    defaults_id, _ = add_defaults("minimal")
+    add_to_repo(defaults_id, repo_ids["target-repo"])
+    add_to_repo(defaults_id, repo_ids["other-product-repo"])
+    uploader = make_uploader(can_change_shared_content=True)
+
+    _, _, defaults_hrefs = await uploader.upload_rpm_modules(
+        module_content(profile="common"),
+        repo_href=repo_href(repo_ids["target-repo"]),
+    )
+
+    assert defaults_hrefs == [defaults_href(defaults_id)]
+    assert "[common]" in stored_defaults(defaults_id)
