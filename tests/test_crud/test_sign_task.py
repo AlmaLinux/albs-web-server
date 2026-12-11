@@ -1,3 +1,6 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -324,7 +327,15 @@ def _signed_packages(artifacts, fingerprint):
 class TestCompleteSignTask:
     """Completion reports are checked against the task they complete."""
 
-    async def _assert_task_failed(self, async_session, data):
+    @pytest.fixture(autouse=True)
+    async def task_in_progress(self, async_session, multi_platform_sign_task):
+        """The task has been handed out to a sign node."""
+        multi_platform_sign_task["sign_task"].status = SignStatus.IN_PROGRESS
+        await async_session.commit()
+
+    async def _assert_task_failed(
+        self, async_session, data, status=SignStatus.FAILED
+    ):
         async def fresh(model, obj_id):
             result = await async_session.execute(
                 select(model)
@@ -335,7 +346,8 @@ class TestCompleteSignTask:
 
         sign_task = await fresh(models.SignTask, data["sign_task"].id)
         build = await fresh(models.Build, data["build"].id)
-        assert sign_task.status == SignStatus.FAILED
+        assert sign_task.status == status
+        assert sign_task.error_message
         assert not build.signed
         for artifact in data["artifacts"]:
             artifact = await fresh(models.BuildTaskArtifact, artifact.id)
@@ -410,3 +422,172 @@ class TestCompleteSignTask:
         await complete_sign_task(data["sign_task"].id, payload)
 
         await self._assert_task_failed(async_session, data)
+
+    async def test_complete_report_signs_build(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        monkeypatch,
+    ):
+        data = multi_platform_sign_task
+        packages = _signed_packages(
+            data["artifacts"], data["sign_key"].fingerprint
+        )
+        monkeypatch.setattr(
+            "alws.crud.sign_task.get_rpm_packages_by_checksums",
+            lambda checksums: {
+                sha256: SimpleNamespace(pulp_href=f"signed-{sha256}")
+                for sha256 in checksums
+            },
+        )
+        pulp_client = SimpleNamespace(modify_repository=AsyncMock())
+        monkeypatch.setattr(
+            "alws.crud.sign_task.PulpClient", lambda *args: pulp_client
+        )
+        payload = SignTaskComplete(
+            build_id=data["build"].id,
+            success=True,
+            packages=packages,
+        )
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        sign_task = await async_session.scalar(
+            select(models.SignTask)
+            .where(models.SignTask.id == data["sign_task"].id)
+            .execution_options(populate_existing=True)
+        )
+        signed = await async_session.scalar(
+            select(models.Build.signed).where(
+                models.Build.id == data["build"].id
+            )
+        )
+        assert sign_task.status == SignStatus.COMPLETED
+        assert signed
+        pulp_client.modify_repository.assert_awaited()
+
+    @pytest.mark.parametrize("left_out", [None, 0, 3])
+    async def test_incomplete_report_fails_task(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        left_out,
+    ):
+        """
+        A sign node reporting success must report every package of the
+        task, an empty or partial report does not sign the build.
+        """
+        data = multi_platform_sign_task
+        packages = _signed_packages(
+            data["artifacts"], data["sign_key"].fingerprint
+        )
+        if left_out is None:
+            packages = []
+        else:
+            del packages[left_out]
+        payload = SignTaskComplete(
+            build_id=data["build"].id,
+            success=True,
+            packages=packages,
+        )
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        await self._assert_task_failed(async_session, data)
+
+    async def test_duplicated_package_fails_task(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+    ):
+        data = multi_platform_sign_task
+        packages = _signed_packages(
+            data["artifacts"], data["sign_key"].fingerprint
+        )
+        packages.append(dict(packages[0]))
+        payload = SignTaskComplete(
+            build_id=data["build"].id,
+            success=True,
+            packages=packages,
+        )
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        await self._assert_task_failed(async_session, data)
+
+    @pytest.mark.parametrize("field", ["name", "arch"])
+    async def test_package_reported_as_other_package_fails_task(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        field,
+    ):
+        data = multi_platform_sign_task
+        packages = _signed_packages(
+            data["artifacts"], data["sign_key"].fingerprint
+        )
+        # the binary package of the first platform is reported under the
+        # name or arch of its source package
+        packages[1][field] = packages[0][field]
+        payload = SignTaskComplete(
+            build_id=data["build"].id,
+            success=True,
+            packages=packages,
+        )
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        await self._assert_task_failed(async_session, data)
+
+    @pytest.mark.parametrize(
+        "status",
+        [SignStatus.IDLE, SignStatus.COMPLETED, SignStatus.FAILED],
+    )
+    async def test_task_not_in_progress_is_not_completed(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        status,
+    ):
+        data = multi_platform_sign_task
+        data["sign_task"].status = status
+        data["sign_task"].error_message = "Earlier report"
+        await async_session.commit()
+        payload = SignTaskComplete(
+            build_id=data["build"].id,
+            success=False,
+            error_message="Reported again",
+        )
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        await self._assert_task_failed(async_session, data, status=status)
+        error_message = await async_session.scalar(
+            select(models.SignTask.error_message).where(
+                models.SignTask.id == data["sign_task"].id
+            )
+        )
+        assert error_message == "Earlier report"
+
+    async def test_failure_report_without_message_sets_error_message(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+    ):
+        data = multi_platform_sign_task
+        payload = SignTaskComplete(build_id=data["build"].id, success=False)
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        await self._assert_task_failed(async_session, data)
+
+    async def test_unknown_task_is_ignored(
+        self,
+        multi_platform_sign_task,
+    ):
+        data = multi_platform_sign_task
+        payload = SignTaskComplete(build_id=data["build"].id, success=True)
+
+        assert await complete_sign_task(
+            data["sign_task"].id + 1000, payload
+        ) is None
