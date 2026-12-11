@@ -1,4 +1,6 @@
+import hashlib
 import uuid
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import status
@@ -25,6 +27,24 @@ data:
   license:
     module:
     - MIT
+  profiles:
+    common:
+      rpms:
+      - testpackage
+    minimal:
+      rpms:
+      - testpackage
+...
+"""
+
+DEFAULTS_TEMPLATE = """---
+document: modulemd-defaults
+version: 1
+data:
+  module: testmodule
+  stream: "1"
+  profiles:
+    "1": [{profile}]
 ...
 """
 
@@ -125,6 +145,56 @@ def repo_href(repo_id):
     return f"/pulp/api/v3/repositories/rpm/rpm/{repo_id}/"
 
 
+def module_content(description="Original description", profile=None):
+    content = MODULE_TEMPLATE.format(description=description)
+    if profile:
+        content += DEFAULTS_TEMPLATE.format(profile=profile)
+    return content
+
+
+def add_defaults(profile, stream="1"):
+    """Stores module defaults in Pulp, as an upload of them would."""
+    index = IndexWrapper.from_template(module_content(profile=profile))
+    snippet = index.get_module_defaults_as_str("testmodule")
+    defaults_id = uuid.uuid4()
+    with open_session("pulp") as pulp_db:
+        pulp_db.execute(
+            text("INSERT INTO core_content VALUES (:id, now())"),
+            {"id": defaults_id},
+        )
+        pulp_db.execute(
+            text(
+                "INSERT INTO rpm_modulemddefaults VALUES (:id, 'testmodule', "
+                ":stream, :profiles, :digest, :snippet)"
+            ),
+            {
+                "id": defaults_id,
+                "stream": stream,
+                "profiles": f'["{profile}"]',
+                "digest": hashlib.sha256(snippet.encode("utf-8")).hexdigest(),
+                "snippet": snippet,
+            },
+        )
+    return defaults_id, snippet
+
+
+def stored_defaults(defaults_id):
+    with open_session("pulp") as pulp_db:
+        return pulp_db.execute(
+            text(
+                "SELECT snippet FROM rpm_modulemddefaults "
+                "WHERE content_ptr_id = :id"
+            ),
+            {"id": defaults_id},
+        ).scalar_one()
+
+
+def make_uploader(repo_name="target-repo"):
+    uploader = MetadataUploader(None, repo_name)
+    uploader.pulp = AsyncMock()
+    return uploader
+
+
 async def test_module_of_other_repository_is_not_changed(pulp_module):
     module_id, repo_ids, snippet = pulp_module
     add_to_repo(module_id, repo_ids["target-repo"])
@@ -189,3 +259,53 @@ async def test_module_of_target_repository_only_is_updated(pulp_module):
     ]
     assert new_snippet != snippet
     assert stored_snippet(module_id) == new_snippet
+
+
+async def test_dry_run_does_not_change_module_defaults(pulp_module):
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    defaults_id, defaults_snippet = add_defaults("common")
+    add_to_repo(defaults_id, repo_ids["target-repo"])
+    uploader = make_uploader()
+
+    await uploader.upload_rpm_modules(
+        module_content(profile="minimal"),
+        dry_run=True,
+        repo_href=repo_href(repo_ids["target-repo"]),
+    )
+
+    assert stored_defaults(defaults_id) == defaults_snippet
+    assert not uploader.pulp.mock_calls
+
+
+async def test_dry_run_does_not_create_module_defaults(pulp_module):
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    uploader = make_uploader()
+
+    await uploader.upload_rpm_modules(
+        module_content(profile="common"),
+        dry_run=True,
+        repo_href=repo_href(repo_ids["target-repo"]),
+    )
+
+    assert not uploader.pulp.mock_calls
+
+
+async def test_dry_run_does_not_change_repository(pulp_module, monkeypatch):
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    monkeypatch.setattr(
+        "alws.utils.uploader."
+        "get_removed_rpm_packages_from_latest_repo_version",
+        lambda repo_id: [AsyncMock(pulp_href="removed-package-href")],
+    )
+    uploader = make_uploader()
+
+    await uploader.upload_modules(
+        repo_href(repo_ids["target-repo"]),
+        module_content(profile="common"),
+        dry_run=True,
+    )
+
+    assert not uploader.pulp.mock_calls

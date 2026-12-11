@@ -202,6 +202,13 @@ class MetadataUploader:
 
                 href = None
                 default_profiles = _index.get_module_default_profiles(module.name, module.stream)
+                if dry_run:
+                    if defaults_snippet and default_profiles:
+                        logging.info(
+                            "DRY_RUN: Creating or updating module defaults "
+                            "in Pulp"
+                        )
+                    continue
                 if not pulp_defaults and defaults_snippet and default_profiles:
                     href = await self.pulp.create_module_defaults(
                         module.name,
@@ -287,6 +294,9 @@ class MetadataUploader:
                 add=final_additions,
                 remove=modules_in_version,
             )
+        if dry_run:
+            logging.info("DRY_RUN: Modules upload has been finished")
+            return
         removed_pkgs = get_removed_rpm_packages_from_latest_repo_version(
             get_uuid_from_pulp_href(repo_href),
         )
@@ -296,9 +306,8 @@ class MetadataUploader:
                 repo_href,
                 add=[pkg.pulp_href for pkg in removed_pkgs],
             )
-        if not dry_run:
-            logging.info("Publishing new repository version")
-            await self.pulp.create_rpm_publication(repo_href)
+        logging.info("Publishing new repository version")
+        await self.pulp.create_rpm_publication(repo_href)
         logging.info("Modules upload has been finished")
 
     async def process_uploaded_files(
