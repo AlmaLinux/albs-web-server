@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections import defaultdict
 from typing import (
     Any,
     Dict,
@@ -8,10 +9,17 @@ from typing import (
     Union,
 )
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.orm import (
+    joinedload,
+    load_only,
+    noload,
+    selectinload,
+    with_expression,
+)
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.sql.expression import func
 
 from alws import models
@@ -38,6 +46,10 @@ __all__ = [
 
 
 logger = logging.getLogger(__name__)
+
+# How many of a product's newest builds the public product routes return;
+# long-lived products have tens of thousands of builds.
+PRODUCT_BUILDS_LIMIT = 100
 
 
 async def add_repos_to_product(
@@ -192,18 +204,60 @@ async def create_product(
     return product
 
 
+async def _load_newest_builds(
+    db: AsyncSession,
+    db_products: List[models.Product],
+    limit: int,
+):
+    if not db_products:
+        return
+    newest = (
+        select(models.ProductBuilds.c.build_id)
+        .where(models.ProductBuilds.c.product_id == models.Product.id)
+        .order_by(models.ProductBuilds.c.build_id.desc())
+        .limit(limit)
+        .lateral()
+    )
+    builds = defaultdict(list)
+    for product_id, build in await db.execute(
+        select(models.Product.id, models.Build)
+        .select_from(models.Product)
+        .join(newest, true())
+        .join(models.Build, models.Build.id == newest.c.build_id)
+        .where(models.Product.id.in_([p.id for p in db_products]))
+        .order_by(models.Build.id.desc())
+        .options(load_only(models.Build.id))
+    ):
+        builds[product_id].append(build)
+    for db_product in db_products:
+        set_committed_value(db_product, 'builds', builds[db_product.id])
+
+
 async def get_products(
     db: AsyncSession,
     search_string: Optional[str] = None,
     page_number: Optional[int] = None,
     product_id: Optional[int] = None,
     product_name: Optional[str] = None,
+    builds_limit: Optional[int] = None,
 ) -> Union[
     List[models.Product],
     models.Product,
     Dict[str, Any],
     None,
 ]:
+    # Without builds_limit, Product.builds holds every build of the product,
+    # loaded id-only (product_schema.ProductBuild only serializes the id).
+    # With it, only the newest builds_limit builds per product are loaded
+    # and builds_count holds the total, so the size of a response no longer
+    # grows with the number of builds.
+    if builds_limit is None:
+        builds_loader = selectinload(models.Product.builds).load_only(
+            models.Build.id
+        )
+    else:
+        builds_loader = noload(models.Product.builds)
+
     def generate_query(count=False):
         query = (
             select(models.Product)
@@ -211,17 +265,15 @@ async def get_products(
                 models.Product.id.desc(),
             )
             .options(
-                # product_schema.ProductBuild only serializes the id, but the
-                # default load fetches every column of every build attached to
-                # the product - mock_options is JSONB and dominates the row.
-                #
-                # This is a mitigation, not a fix: the number of rows is still
-                # unbounded (a long-lived product has tens of thousands of
-                # builds, and GET /products/ has no mandatory pagination). The
-                # real fix is to replace `builds` with a count in
-                # product_schema.Product, which needs albs-frontend to stop
-                # reading `product.builds.length` (ProductFeed.vue) first.
-                selectinload(models.Product.builds).load_only(models.Build.id),
+                builds_loader,
+                with_expression(
+                    models.Product.builds_count,
+                    select(func.count())
+                    .where(
+                        models.ProductBuilds.c.product_id == models.Product.id
+                    )
+                    .scalar_subquery(),
+                ),
                 selectinload(models.Product.owner),
                 selectinload(models.Product.platforms),
                 selectinload(models.Product.repositories),
@@ -256,8 +308,11 @@ async def get_products(
         return query
 
     if page_number:
+        db_products = (await db.execute(generate_query())).scalars().all()
+        if builds_limit is not None:
+            await _load_newest_builds(db, db_products, builds_limit)
         return {
-            'products': (await db.execute(generate_query())).scalars().all(),
+            'products': db_products,
             'total_products': (
                 await db.execute(generate_query(count=True))
             ).scalar(),
@@ -270,8 +325,14 @@ async def get_products(
                 models.Product.name == product_name,
             )
         )
-        return (await db.execute(query)).scalars().first()
-    return (await db.execute(generate_query())).scalars().all()
+        db_product = (await db.execute(query)).scalars().first()
+        if db_product and builds_limit is not None:
+            await _load_newest_builds(db, [db_product], builds_limit)
+        return db_product
+    db_products = (await db.execute(generate_query())).scalars().all()
+    if builds_limit is not None:
+        await _load_newest_builds(db, db_products, builds_limit)
+    return db_products
 
 
 async def remove_product(

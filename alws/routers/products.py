@@ -48,7 +48,10 @@ async def get_products(
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
 ):
     return await products.get_products(
-        db, page_number=pageNumber, search_string=search_string
+        db,
+        page_number=pageNumber,
+        search_string=search_string,
+        builds_limit=products.PRODUCT_BUILDS_LIMIT,
     )
 
 
@@ -99,7 +102,11 @@ async def get_product(
     product_id: int,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
 ):
-    db_product = await products.get_products(db, product_id=product_id)
+    db_product = await products.get_products(
+        db,
+        product_id=product_id,
+        builds_limit=products.PRODUCT_BUILDS_LIMIT,
+    )
     if db_product is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
