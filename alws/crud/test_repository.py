@@ -21,17 +21,11 @@ from alws.perms.roles import (
     Contributor,
     Observer,
 )
-from alws.perms.actions import (
-    UpdateTest,
-    DeleteTest,
-)
 from alws.models import (
     Team,
     User,
-    UserAction,
     UserRole,
 )
-from alws.crud.actions import ensure_all_actions_exist
 
 
 
@@ -259,11 +253,16 @@ def get_team_role_name(team_name: str, role_name: str):
     return f'{team_name}_{role_name}'
 
 async def create_test_repository_role_mapping(session: AsyncSession, team_name: str):
+    """
+    The roles a new test repository of the team is shared with: the
+    team's contributor role, as it is. The actions a role grants are
+    shared by everything of the team, so the role is not changed here:
+    contributors can update the repository, deleting it is up to the
+    owner, managers and superusers.
+    """
     required_roles = (Contributor,)
-    required_actions = (UpdateTest, DeleteTest)
     role_names = [get_team_role_name(team_name, role.name) for role in required_roles]
-
-    existing_roles = (
+    return (
         await session.execute(
             select(UserRole).where(
                 UserRole.name.in_(role_names)
@@ -272,22 +271,6 @@ async def create_test_repository_role_mapping(session: AsyncSession, team_name: 
             )
         )
     ).scalars().all()
-    await ensure_all_actions_exist(session)
-    existing_actions = (await session.execute(
-        select(UserAction))).scalars().all()
-    actions_to_add = []
-    for existing_action in existing_actions:
-        for action in required_actions:
-            if action.name == existing_action.name:
-                actions_to_add.append(existing_action)
-
-    for role in existing_roles:
-        for action in actions_to_add:
-            if action not in role.actions:
-                role.actions.append(action)
-    await session.flush()
-
-    return existing_roles
 
 
 async def create_repository(

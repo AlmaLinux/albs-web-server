@@ -344,6 +344,49 @@ class TestTestRepositoryCreate(BaseAsyncTestCase):
                 response.status_code == self.status_codes.HTTP_403_FORBIDDEN
             ), response.text
 
+    async def test_creation_keeps_contributor_role(
+        self,
+        async_session: AsyncSession,
+    ):
+        team_name = 'perm-test-repo-role-team'
+        team_id = await get_or_create_team(async_session, team_name)
+        role_name = get_team_role_name(team_name, 'contributor')
+
+        async def contributor_actions():
+            async_session.expire_all()
+            role = (
+                (
+                    await async_session.execute(
+                        select(models.UserRole)
+                        .where(models.UserRole.name == role_name)
+                        .options(selectinload(models.UserRole.actions))
+                    )
+                )
+                .scalars()
+                .one()
+            )
+            return {action.name for action in role.actions}
+
+        before = await contributor_actions()
+        assert 'delete_test' not in before
+        await set_user_role(async_session, role_name, grant=True)
+        try:
+            response = await self.make_request(
+                'post',
+                '/api/v1/test_repositories/create/',
+                json={
+                    'name': 'perm-test-repo-role',
+                    'url': 'https://example.com/perm-test-repo-role/',
+                    'tests_dir': 'tests/',
+                    'tests_prefix': 'perm_',
+                    'team_id': team_id,
+                },
+            )
+        finally:
+            await set_user_role(async_session, role_name, grant=False)
+        assert response.is_success, response.text
+        assert await contributor_actions() == before
+
     async def test_unknown_team(self):
         response = await self.make_request(
             'post',
