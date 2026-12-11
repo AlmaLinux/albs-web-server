@@ -264,7 +264,9 @@ async def update_members(
         db_team_members_update_operation(db_user)
         db_user_role_update_operation(db_contributor_team_role)
         if operation == 'remove':
-            for user_role in db_user.roles:
+            # Iterate over a copy: removing a role from the list being
+            # iterated over would skip the role that follows it
+            for user_role in list(db_user.roles):
                 if user_role in db_team.roles:
                     db_user_role_update_operation(user_role)
         items_to_update.append(db_user)
