@@ -4,6 +4,7 @@ import io
 import logging
 import re
 import typing
+from collections import defaultdict
 
 from aiohttp.client_exceptions import ClientResponseError
 from fastapi import UploadFile, status
@@ -52,15 +53,82 @@ class MetadataUploader:
         self.repo_name = repo_name
         self.can_change_shared_content = can_change_shared_content
 
-    def check_shared_content_change(
+    async def get_related_build_ids(self, repo_href: str) -> typing.Set[int]:
+        """
+        Returns the IDs of the builds whose repositories may share content
+        with the given repository: the builds of the products the
+        repository belongs to, or the build of a build repository.
+        """
+        target_ids = select(models.Repository.id).where(
+            models.Repository.pulp_href == repo_href
+        )
+        product_builds = (
+            await self.session.execute(
+                select(models.ProductBuilds.c.build_id)
+                .join(
+                    models.ProductRepositories,
+                    models.ProductRepositories.c.product_id
+                    == models.ProductBuilds.c.product_id,
+                )
+                .where(
+                    models.ProductRepositories.c.repository_id.in_(target_ids)
+                )
+            )
+        ).scalars().all()
+        own_builds = (
+            await self.session.execute(
+                select(models.BuildRepo.c.build_id).where(
+                    models.BuildRepo.c.repository_id.in_(target_ids)
+                )
+            )
+        ).scalars().all()
+        return {*product_builds, *own_builds}
+
+    async def get_unrelated_repos(
+        self,
+        other_repos: typing.Dict[str, str],
+        repo_href: typing.Optional[str],
+    ) -> typing.List[str]:
+        """
+        Returns the names of the given other repositories, by name with
+        their hrefs, that are not build repositories of a build related
+        to the target repository (see get_related_build_ids).
+        """
+        if self.session is None or not repo_href:
+            return sorted(other_repos)
+        related_builds = await self.get_related_build_ids(repo_href)
+        if not related_builds:
+            return sorted(other_repos)
+        builds_by_href = defaultdict(set)
+        rows = await self.session.execute(
+            select(models.Repository.pulp_href, models.BuildRepo.c.build_id)
+            .join(
+                models.BuildRepo,
+                models.BuildRepo.c.repository_id == models.Repository.id,
+            )
+            .where(models.Repository.pulp_href.in_(other_repos.values()))
+        )
+        for href, build_id in rows:
+            builds_by_href[href].add(build_id)
+        return sorted(
+            name
+            for name, href in other_repos.items()
+            if not builds_by_href[href]
+            or not builds_by_href[href] <= related_builds
+        )
+
+    async def check_shared_content_change(
         self,
         description: str,
-        other_repos: typing.List[str],
+        other_repos: typing.Dict[str, str],
+        repo_href: typing.Optional[str],
         hint: str = "",
     ):
         """
         Rejects a change of Pulp content that the given other repositories
-        contain, unless the uploader may change shared content.
+        contain, unless the uploader may change shared content or all of
+        them are build repositories of builds related to the target
+        repository, which hold the same content as the target one.
         """
         if not other_repos:
             return
@@ -72,9 +140,21 @@ class MetadataUploader:
                 ", ".join(other_repos),
             )
             return
+        unrelated_repos = await self.get_unrelated_repos(
+            other_repos, repo_href
+        )
+        if not unrelated_repos:
+            logging.info(
+                "%s is changed from %s, the change also applies to the "
+                "build repositories %s",
+                description,
+                self.repo_name,
+                ", ".join(other_repos),
+            )
+            return
         raise UploadError(
             f"{description} already exists in other repositories "
-            f"({', '.join(other_repos)}) with different metadata, it "
+            f"({', '.join(unrelated_repos)}) with different metadata, it "
             f"cannot be changed from {self.repo_name}.{hint}",
             status=status.HTTP_409_CONFLICT,
         )
@@ -103,14 +183,14 @@ class MetadataUploader:
         pulp_session,
         content_id,
         repo_href: typing.Optional[str],
-    ) -> typing.List[str]:
+    ) -> typing.Dict[str, str]:
         """
-        Returns the names of the repositories, other than the given one,
-        whose latest version contains the content. Repositories the
-        content was removed from do not count.
+        Returns the repositories, other than the given one, whose latest
+        version contains the content, as their hrefs by name. Repositories
+        the content was removed from do not count.
         """
         query = (
-            select(CoreRepository.name)
+            select(CoreRepository.name, CoreRepository.pulp_id)
             .join(
                 CoreRepositoryContent,
                 CoreRepositoryContent.repository_id == CoreRepository.pulp_id,
@@ -125,7 +205,10 @@ class MetadataUploader:
             query = query.where(
                 CoreRepository.pulp_id != get_uuid_from_pulp_href(repo_href)
             )
-        return sorted(pulp_session.execute(query).scalars().all())
+        return {
+            name: f"/pulp/api/v3/repositories/rpm/rpm/{pulp_id}/"
+            for name, pulp_id in sorted(pulp_session.execute(query).all())
+        }
 
     async def upload_module_defaults(
         self,
@@ -194,10 +277,11 @@ class MetadataUploader:
         other_repos = self.get_other_content_repos(
             pulp_session, pulp_defaults.content_ptr_id, repo_href
         )
-        self.check_shared_content_change(
+        await self.check_shared_content_change(
             f"Modulemd-defaults document of module "
             f"{module.name}:{module.stream}",
             other_repos,
+            repo_href,
         )
         if dry_run:
             logging.info("DRY_RUN: Updating existing module defaults in Pulp")
@@ -291,9 +375,10 @@ class MetadataUploader:
                     other_repos = self.get_other_content_repos(
                         pulp_session, pulp_module.content_ptr_id, repo_href
                     )
-                    self.check_shared_content_change(
+                    await self.check_shared_content_change(
                         f"Module {pulp_module.nsvca}",
                         other_repos,
+                        repo_href,
                         hint=(
                             " Upload it with a new version or context "
                             "instead."

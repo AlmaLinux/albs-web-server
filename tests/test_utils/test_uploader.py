@@ -5,11 +5,14 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import status
 from fastapi_sqla import open_session
-from sqlalchemy import text
+from sqlalchemy import delete, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from alws import models
 from alws.errors import UploadError
 from alws.utils.modularity import IndexWrapper
 from alws.utils.uploader import MetadataUploader
+from tests.constants import ADMIN_USER_ID
 
 pytestmark = pytest.mark.anyio
 
@@ -194,9 +197,13 @@ def stored_defaults(defaults_id):
         ).scalar_one()
 
 
-def make_uploader(repo_name="target-repo", can_change_shared_content=False):
+def make_uploader(
+    repo_name="target-repo",
+    can_change_shared_content=False,
+    session=None,
+):
     uploader = MetadataUploader(
-        None,
+        session,
         repo_name,
         can_change_shared_content=can_change_shared_content,
     )
@@ -472,3 +479,172 @@ async def test_privileged_upload_changes_module_defaults_of_other_repository(
 
     assert defaults_hrefs == [defaults_href(defaults_id)]
     assert "[common]" in stored_defaults(defaults_id)
+
+
+@pytest.fixture
+async def build_repos(async_session: AsyncSession, pulp_module):
+    """
+    The target repository belongs to a product. 'build-repo' and
+    'build-debug-repo' are repositories of a build of the product,
+    'other-build-repo' is a repository of a build outside it.
+    """
+    _, repo_ids, _ = pulp_module
+    names = ("build-repo", "build-debug-repo", "other-build-repo")
+    with open_session("pulp") as pulp_db:
+        for name in names:
+            repo_ids[name] = uuid.uuid4()
+            pulp_db.execute(
+                text("INSERT INTO core_repository VALUES (:id, :name)"),
+                {"id": repo_ids[name], "name": name},
+            )
+    repos = {
+        name: models.Repository(
+            name=name,
+            arch="x86_64",
+            url=f"http://example.com/{name}/",
+            type="rpm",
+            debug=name == "build-debug-repo",
+            pulp_href=repo_href(repo_ids[name]),
+        )
+        for name in ("target-repo", *names)
+    }
+    product_build = models.Build(
+        owner_id=ADMIN_USER_ID,
+        mock_options={},
+        repos=[repos["build-repo"], repos["build-debug-repo"]],
+    )
+    other_build = models.Build(
+        owner_id=ADMIN_USER_ID,
+        mock_options={},
+        repos=[repos["other-build-repo"]],
+    )
+    product = models.Product(
+        name="uploader-test-product",
+        owner_id=ADMIN_USER_ID,
+        repositories=[repos["target-repo"]],
+        builds=[product_build],
+    )
+    async_session.add_all([product, other_build])
+    await async_session.commit()
+    yield repos
+    build_ids = [product_build.id, other_build.id]
+    await async_session.execute(
+        delete(models.ProductBuilds).where(
+            models.ProductBuilds.c.product_id == product.id
+        )
+    )
+    await async_session.execute(
+        delete(models.ProductRepositories).where(
+            models.ProductRepositories.c.product_id == product.id
+        )
+    )
+    await async_session.execute(
+        delete(models.BuildRepo).where(
+            models.BuildRepo.c.build_id.in_(build_ids)
+        )
+    )
+    await async_session.execute(
+        delete(models.Product).where(models.Product.id == product.id)
+    )
+    await async_session.execute(
+        delete(models.Build).where(models.Build.id.in_(build_ids))
+    )
+    await async_session.execute(
+        delete(models.Repository).where(
+            models.Repository.id.in_([repo.id for repo in repos.values()])
+        )
+    )
+    await async_session.commit()
+
+
+async def test_module_of_product_build_repository_is_updated(
+    async_session: AsyncSession,
+    pulp_module,
+    build_repos,
+):
+    """
+    A module released to a product is also in the build repository it
+    was released from, which does not keep its owner from fixing it.
+    """
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    add_to_repo(module_id, repo_ids["build-repo"])
+    uploader = make_uploader(session=async_session)
+    new_snippet, _ = render("Changed description")
+
+    await uploader.upload_rpm_modules(
+        module_content(description="Changed description"),
+        repo_href=repo_href(repo_ids["target-repo"]),
+    )
+
+    assert stored_snippet(module_id) == new_snippet
+
+
+async def test_module_of_own_build_repositories_is_updated(
+    async_session: AsyncSession,
+    pulp_module,
+    build_repos,
+):
+    module_id, repo_ids, _ = pulp_module
+    add_to_repo(module_id, repo_ids["build-repo"])
+    add_to_repo(module_id, repo_ids["build-debug-repo"])
+    uploader = make_uploader("build-repo", session=async_session)
+    new_snippet, _ = render("Changed description")
+
+    await uploader.upload_rpm_modules(
+        module_content(description="Changed description"),
+        repo_href=repo_href(repo_ids["build-repo"]),
+    )
+
+    assert stored_snippet(module_id) == new_snippet
+
+
+@pytest.mark.parametrize(
+    "other_repos",
+    [
+        ("other-build-repo",),
+        ("build-repo", "other-product-repo"),
+    ],
+)
+async def test_module_of_unrelated_repository_is_not_changed(
+    async_session: AsyncSession,
+    pulp_module,
+    build_repos,
+    other_repos,
+):
+    module_id, repo_ids, snippet = pulp_module
+    add_to_repo(module_id, repo_ids["target-repo"])
+    for name in other_repos:
+        add_to_repo(module_id, repo_ids[name])
+    uploader = make_uploader(session=async_session)
+
+    with pytest.raises(UploadError) as error:
+        await uploader.upload_rpm_modules(
+            module_content(description="Changed description"),
+            repo_href=repo_href(repo_ids["target-repo"]),
+        )
+
+    assert error.value.status == status.HTTP_409_CONFLICT
+    # only the repository that keeps the change from being made is named
+    assert f"({other_repos[-1]})" in error.value.detail
+    assert stored_snippet(module_id) == snippet
+
+
+async def test_module_of_product_repository_is_not_changed_from_build(
+    async_session: AsyncSession,
+    pulp_module,
+    build_repos,
+):
+    module_id, repo_ids, snippet = pulp_module
+    add_to_repo(module_id, repo_ids["build-repo"])
+    add_to_repo(module_id, repo_ids["target-repo"])
+    uploader = make_uploader("build-repo", session=async_session)
+
+    with pytest.raises(UploadError) as error:
+        await uploader.upload_rpm_modules(
+            module_content(description="Changed description"),
+            repo_href=repo_href(repo_ids["build-repo"]),
+        )
+
+    assert error.value.status == status.HTTP_409_CONFLICT
+    assert stored_snippet(module_id) == snippet
