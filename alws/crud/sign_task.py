@@ -33,6 +33,32 @@ from alws.utils.copr import create_product_sign_key_repo
 from alws.utils.debuginfo import is_debuginfo_rpm
 from alws.utils.pulp_client import PulpClient
 from alws.utils.pulp_utils import get_rpm_packages_by_checksums
+from alws.utils.rpm_package import get_rpm_packages_info
+
+
+def _get_artifacts_sha256(
+    artifacts: typing.List[models.BuildTaskArtifact],
+) -> typing.Dict[int, typing.Optional[str]]:
+    """
+    Returns the sha256 checksum of every artifact, by artifact id.
+    The checksum recorded when the build finished is used; artifacts
+    created before it was recorded are looked up in Pulp.
+    """
+    checksums = {}
+    missing = []
+    for artifact in artifacts:
+        sha256 = (artifact.meta or {}).get("sha256")
+        if sha256:
+            checksums[artifact.id] = sha256
+        else:
+            missing.append(artifact)
+    if missing:
+        pulp_info = get_rpm_packages_info(missing)
+        for artifact in missing:
+            checksums[artifact.id] = pulp_info.get(artifact.href, {}).get(
+                "sha256"
+            )
+    return checksums
 
 
 @dataclass(eq=True, frozen=True)
@@ -328,6 +354,35 @@ async def get_available_sign_task(
     build_binary_rpms = build_binary_rpms.scalars().all()
     if not build_binary_rpms:
         return {}
+    checksums = _get_artifacts_sha256([
+        rpm.artifact for rpm in (*build_src_rpms, *build_binary_rpms)
+    ])
+    no_checksum = sorted(
+        rpm.artifact.name
+        for rpm in (*build_src_rpms, *build_binary_rpms)
+        if not checksums.get(rpm.artifact.id)
+    )
+    if no_checksum:
+        # the sign node checks every downloaded package against its
+        # checksum, a package without one cannot be signed
+        logging.error(
+            "Sign task %s: no sha256 checksum for %s",
+            sign_task.id,
+            ", ".join(no_checksum),
+        )
+        await db.execute(
+            update(models.SignTask)
+            .where(models.SignTask.id == sign_task.id)
+            .values(
+                status=SignStatus.FAILED,
+                error_message=(
+                    "Cannot find the sha256 checksum of the packages: "
+                    + ", ".join(no_checksum)
+                ),
+            )
+        )
+        await db.flush()
+        return {}
     sign_task_payload = {
         "id": sign_task.id,
         "build_id": sign_task.build_id,
@@ -349,6 +404,8 @@ async def get_available_sign_task(
             "id": src_rpm.artifact.id,
             "name": src_rpm.artifact.name,
             "cas_hash": src_rpm.artifact.cas_hash,
+            "checksum": checksums[src_rpm.artifact.id],
+            "checksum_type": "sha256",
             "arch": "src",
             "type": "rpm",
             "download_url": __get_package_url(repo.url, src_rpm.artifact.name),
@@ -371,6 +428,8 @@ async def get_available_sign_task(
             "id": binary_rpm.artifact.id,
             "name": binary_rpm.artifact.name,
             "cas_hash": binary_rpm.artifact.cas_hash,
+            "checksum": checksums[binary_rpm.artifact.id],
+            "checksum_type": "sha256",
             "arch": build_task.arch,
             "type": "rpm",
             "download_url": __get_package_url(

@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from alws import models
 from alws.constants import SignStatus
 from alws.crud.sign_task import get_available_sign_task
+from alws.schemas.sign_schema import AvailableSignTask
 from tests.constants import ADMIN_USER_ID
 
 
@@ -69,6 +70,7 @@ class TestGetAvailableSignTask:
 
         source_rpms = []
         binary_rpms = []
+        artifacts = []
         for platform in (base_platform, second_platform):
             build_task = build_tasks[platform.id]
             src_artifact = models.BuildTaskArtifact(
@@ -76,13 +78,16 @@ class TestGetAvailableSignTask:
                 name=f"test-package-{platform.id}-1.0-1.src.rpm",
                 type="rpm",
                 href=f"test-src-href-{platform.id}",
+                meta={"sha256": f"{platform.id:064x}"},
             )
             binary_artifact = models.BuildTaskArtifact(
                 build_task_id=build_task.id,
                 name=f"test-package-{platform.id}-1.0-1.x86_64.rpm",
                 type="rpm",
                 href=f"test-binary-href-{platform.id}",
+                meta={"sha256": f"{platform.id:063x}f"},
             )
+            artifacts.extend([src_artifact, binary_artifact])
             async_session.add_all([src_artifact, binary_artifact])
             await async_session.flush()
             source_rpm = models.SourceRpm(
@@ -112,6 +117,8 @@ class TestGetAvailableSignTask:
             "sign_key": sign_key,
             "platforms": (base_platform, second_platform),
             "build": build,
+            "artifacts": artifacts,
+            "sign_task": sign_task,
         }
 
         repo_ids = [repo.id for repo in repos]
@@ -169,3 +176,84 @@ class TestGetAvailableSignTask:
         expected_platform_ids = set(platform_names)
         assert src_platforms == expected_platform_ids
         assert binary_platforms == expected_platform_ids
+
+    async def test_payload_contains_package_checksums(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+    ):
+        sign_key = multi_platform_sign_task["sign_key"]
+        expected = {
+            artifact.id: artifact.meta["sha256"]
+            for artifact in multi_platform_sign_task["artifacts"]
+        }
+
+        payload = await get_available_sign_task(
+            async_session, [sign_key.keyid]
+        )
+
+        assert payload, "No sign task payload returned"
+        packages = payload["packages"]
+        assert {package["id"] for package in packages} == set(expected)
+        for package in packages:
+            assert package["checksum"] == expected[package["id"]]
+            assert package["checksum_type"] == "sha256"
+        # the router response model must not drop the checksum
+        response = AvailableSignTask(**payload).model_dump()
+        for package in response["packages"]:
+            assert package["checksum"] == expected[package["id"]]
+
+    async def test_checksum_is_taken_from_pulp_without_build_meta(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        monkeypatch,
+    ):
+        sign_key = multi_platform_sign_task["sign_key"]
+        artifacts = multi_platform_sign_task["artifacts"]
+        legacy = artifacts[0]
+        legacy.meta = None
+        await async_session.commit()
+        pulp_sha256 = "a" * 64
+
+        def get_rpm_packages_info(missing):
+            assert [artifact.id for artifact in missing] == [legacy.id]
+            return {legacy.href: {"sha256": pulp_sha256}}
+
+        monkeypatch.setattr(
+            "alws.crud.sign_task.get_rpm_packages_info",
+            get_rpm_packages_info,
+        )
+
+        payload = await get_available_sign_task(
+            async_session, [sign_key.keyid]
+        )
+
+        checksums = {
+            package["id"]: package["checksum"]
+            for package in payload["packages"]
+        }
+        assert checksums[legacy.id] == pulp_sha256
+
+    async def test_task_without_checksum_is_not_handed_out(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        monkeypatch,
+    ):
+        sign_key = multi_platform_sign_task["sign_key"]
+        sign_task = multi_platform_sign_task["sign_task"]
+        multi_platform_sign_task["artifacts"][0].meta = None
+        await async_session.commit()
+        monkeypatch.setattr(
+            "alws.crud.sign_task.get_rpm_packages_info",
+            lambda missing: {},
+        )
+
+        payload = await get_available_sign_task(
+            async_session, [sign_key.keyid]
+        )
+
+        assert payload == {}
+        await async_session.refresh(sign_task)
+        assert sign_task.status == SignStatus.FAILED
