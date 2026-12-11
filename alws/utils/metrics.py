@@ -60,6 +60,11 @@ FUNCTION_DURATION = Histogram(
 # Endpoints we never want to instrument (avoid scrape self-noise).
 _EXCLUDED_PATHS = frozenset({"/metrics"})
 
+# Label only the standard methods, to keep the number of series bounded.
+_HTTP_METHODS = frozenset(
+    {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+)
+
 
 def metrics_app():
     """Return the ASGI app to mount at ``/metrics``.
@@ -94,6 +99,11 @@ def _endpoint_label(request: Request) -> str:
     return "__unmatched__"
 
 
+def _method_label(request: Request) -> str:
+    method = request.method
+    return method if method in _HTTP_METHODS else "other"
+
+
 class PrometheusMiddleware(BaseHTTPMiddleware):
     """Record latency and count for every HTTP request."""
 
@@ -109,7 +119,11 @@ class PrometheusMiddleware(BaseHTTPMiddleware):
             return response
         finally:
             elapsed = time.perf_counter() - start
-            labels = (request.method, _endpoint_label(request), str(status))
+            labels = (
+                _method_label(request),
+                _endpoint_label(request),
+                str(status),
+            )
             HTTP_REQUEST_DURATION.labels(*labels).observe(elapsed)
             HTTP_REQUEST_TOTAL.labels(*labels).inc()
 

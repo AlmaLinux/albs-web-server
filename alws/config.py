@@ -137,6 +137,11 @@ class Settings(BaseSettings):
     # users relying on the former access can be found before it's cut off.
     permissions_enforce: bool = True
 
+    # The fastapi-users password login (/api/v1/auth/login and logout).
+    # Nothing uses it: users log in with GitHub or AlmaLinux ID and
+    # services use issued JWTs, so it's off unless needed for development.
+    password_login_enabled: bool = False
+
     logging_level: Optional[str] = 'INFO'
 
     frontend_baseurl: Annotated[str, Field(validate_default=True)] = (
