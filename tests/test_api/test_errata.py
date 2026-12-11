@@ -40,6 +40,25 @@ class TestErrataEndpoints(BaseAsyncTestCase):
         message = f"Cannot create record:\n{response.text}"
         assert response.status_code == self.status_codes.HTTP_200_OK, message
 
+    @pytest.mark.parametrize(
+        "endpoint", ["/api/v1/errata/", "/api/v1/errata/new/"]
+    )
+    @pytest.mark.parametrize(
+        "errata_id", ["../../ALSA-2022:0123", "ALSA-2022:0123/x", ""]
+    )
+    async def test_record_create_rejects_invalid_id(
+        self,
+        errata_create_payload,
+        endpoint: str,
+        errata_id: str,
+    ):
+        payload = {**errata_create_payload, "id": errata_id}
+        response = await self.make_request("post", endpoint, json=payload)
+        assert (
+            response.status_code
+            == self.status_codes.HTTP_422_UNPROCESSABLE_ENTITY
+        ), response.text
+
     async def test_get_updateinfo_xml(
         self,
         list_updateinfo_records,

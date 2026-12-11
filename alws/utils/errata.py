@@ -464,7 +464,27 @@ def _errata_page_template() -> jinja2.Template:
 
 
 # ALSA-2024:1234, ALBA-2024:A001, ALEA-2025:107608, ...
-ERRATA_PAGE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
+ERRATUM_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
+
+
+def is_valid_erratum_id(erratum_id) -> bool:
+    """
+    Whether an erratum id is safe to use in file names: errata pages, OSV
+    files, etc. are named after it.
+    """
+    return isinstance(erratum_id, str) and bool(
+        ERRATUM_ID_RE.fullmatch(erratum_id)
+    )
+
+
+def check_erratum_id(erratum_id: str) -> str:
+    """
+    Return the erratum id as it is, or raise ValueError if it cannot be
+    used as a file name, for example if it contains a path separator.
+    """
+    if not is_valid_erratum_id(erratum_id):
+        raise ValueError(f"Invalid erratum id: {erratum_id!r}")
+    return erratum_id
 
 
 def errata_page_file_name(errata) -> str:
@@ -474,11 +494,7 @@ def errata_page_file_name(errata) -> str:
     Raises ValueError if the erratum id cannot be used as a file name,
     for example if it contains a path separator.
     """
-    updateinfo_id = errata["updateinfo_id"]
-    if not isinstance(updateinfo_id, str) or not ERRATA_PAGE_ID_RE.fullmatch(
-        updateinfo_id
-    ):
-        raise ValueError(f"Invalid erratum id: {updateinfo_id!r}")
+    updateinfo_id = check_erratum_id(errata["updateinfo_id"])
     return "{0}.html".format(updateinfo_id.replace(":", "-"))
 
 

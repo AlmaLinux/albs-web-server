@@ -2,8 +2,10 @@ import datetime
 from contextlib import nullcontext as does_not_raise
 
 import pytest
+from pydantic import ValidationError
 
 from alws.models import NewErrataPackage
+from alws.schemas.errata_schema import BaseErrataRecord
 from alws.utils.errata import (
     debrand_affected_cpe_list,
     debrand_comment,
@@ -553,3 +555,49 @@ def test_errata_page_outside_errata_dir_is_rejected(tmp_path, updateinfo_id):
     with pytest.raises(ValueError):
         generate_errata_page(make_erratum(updateinfo_id), str(errata_dir))
     assert [p for p in tmp_path.rglob("*") if p != errata_dir] == []
+
+
+def make_errata_record_payload(errata_id: str) -> dict:
+    return {
+        "id": errata_id,
+        "platform_id": 1,
+        "issued_date": "2024-01-02",
+        "updated_date": "2024-01-03",
+        "title": "foo security update",
+        "description": "Fixes CVE-2024-0001",
+        "severity": "moderate",
+        "references": [],
+        "packages": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "errata_id",
+    [
+        "ALSA-2024:1234",
+        "RHSA-2022:7822",
+        "ALBA-2024:A001",
+        "ALSA-2099:A",
+        "ALEA-2026:107608",
+    ],
+)
+def test_errata_record_id_is_accepted(errata_id: str):
+    assert BaseErrataRecord(**make_errata_record_payload(errata_id)).id == (
+        errata_id
+    )
+
+
+@pytest.mark.parametrize(
+    "errata_id",
+    [
+        "../ALSA-2024:1234",
+        "ALSA-2024:1234/../../x",
+        "/tmp/ALSA-2024:1234",
+        "..",
+        "ALSA-2024:1234\\..\\x",
+        "",
+    ],
+)
+def test_errata_record_id_is_rejected(errata_id: str):
+    with pytest.raises(ValidationError, match="Invalid erratum id"):
+        BaseErrataRecord(**make_errata_record_payload(errata_id))
