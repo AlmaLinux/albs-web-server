@@ -575,3 +575,32 @@ class TestAddBuildToProductPermission(BaseAsyncTestCase):
             assert (
                 response.status_code == self.status_codes.HTTP_403_FORBIDDEN
             ), f'{action}:\n{response.text}'
+
+    async def test_missing_build_or_product_is_not_found(
+        self,
+        async_session: AsyncSession,
+        regular_build: models.Build,
+        user_product: models.Product,
+    ):
+        product_team = await self.team_name(
+            async_session, models.Product, user_product.id
+        )
+        manager = get_team_role_name(product_team, Manager.name)
+        missing_build_id = 999999
+        await set_user_role(async_session, manager, grant=True)
+        try:
+            for action in ('add', 'remove'):
+                for build_id, product in (
+                    (missing_build_id, user_product.name),
+                    (regular_build.id, 'missing-product'),
+                ):
+                    response = await self.make_request(
+                        'post',
+                        f'/api/v1/products/{action}/{build_id}/{product}/',
+                    )
+                    assert (
+                        response.status_code
+                        == self.status_codes.HTTP_404_NOT_FOUND
+                    ), f'{action} {build_id} {product}:\n{response.text}'
+        finally:
+            await set_user_role(async_session, manager, grant=False)

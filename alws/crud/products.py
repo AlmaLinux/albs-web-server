@@ -386,6 +386,8 @@ async def modify_product(
     modification: str,
 ):
     db_product = await get_products(db, product_name=product)
+    if not db_product:
+        raise DataNotFoundError(f"Product={product} doesn't exist")
     db_user = await get_user(db, user_id=user_id)
     if not db_user:
         raise DataNotFoundError(f"User={user_id} doesn't exist")
