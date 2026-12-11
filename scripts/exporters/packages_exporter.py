@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import hashlib
+import html
 import json
 import logging
 import os
@@ -529,7 +530,10 @@ class PackagesExporter(BasePulpExporter):
                 erratum['updated_date'],
                 timezone.utc,
             )
-            content = f"<pre>{erratum['description']}</pre>"
+            # The content is HTML: the description is text. Escaping it
+            # also escapes the ">" of any "]]>" in it, which would end the
+            # CDATA section the content is put in
+            content = f"<pre>{html.escape(erratum['description'] or '')}</pre>"
 
             entry = feed.add_entry()
             entry.title(title)

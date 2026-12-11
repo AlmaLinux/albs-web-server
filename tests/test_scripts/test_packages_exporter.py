@@ -1,9 +1,11 @@
 import asyncio
 import hashlib
+import html
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from xml.etree import ElementTree
 
 import createrepo_c as cr
 import pytest
@@ -812,6 +814,31 @@ def test_oval_request_failure_is_raised_when_collected(monkeypatch):
     futures = start_oval_requests(_make_exporter(), ["AlmaLinux-8"])
     with pytest.raises(RuntimeError, match="web server is down"):
         futures["AlmaLinux-8"].result(timeout=10)
+
+
+def test_rss_description_is_escaped():
+    description = "Fixes <script>alert(1)</script> ]]><b>x</b> & more"
+    modern_cache = {
+        "data": [
+            {
+                "id": "ALSA-2024:0001",
+                "title": "Moderate: foo security update",
+                "description": description,
+                "updated_date": 1704240000,
+            }
+        ]
+    }
+    rss = asyncio.run(
+        _make_exporter().generate_rss("AlmaLinux-8", modern_cache)
+    )
+    assert "<![CDATA[<pre>" in rss
+    item = ElementTree.fromstring(rss).find("channel/item")
+    content = item.find("description").text
+    assert content == (
+        "<pre>Fixes &lt;script&gt;alert(1)&lt;/script&gt; ]]&gt;"
+        "&lt;b&gt;x&lt;/b&gt; &amp; more</pre>"
+    )
+    assert html.unescape(content) == f"<pre>{description}</pre>"
 
 
 class TestSignatureCheckOfUnchangedRepositories:
