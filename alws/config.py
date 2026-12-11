@@ -1,3 +1,4 @@
+import logging
 import urllib.parse
 from typing import Annotated, List, Optional
 
@@ -192,3 +193,53 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+# Settings whose defaults are credentials of the development setup
+_DEFAULT_CREDENTIAL_SETTINGS = (
+    'pulp_user',
+    'pulp_password',
+    'pulp_database_url',
+    'pulp_async_database_url',
+    'database_url',
+    'sync_database_url',
+    'fastapi_sqla__async__sqlalchemy_url',
+    'sqlalchemy_url',
+    'fastapi_sqla__pulp__sqlalchemy_url',
+    'fastapi_sqla__pulp_async__sqlalchemy_url',
+    'almalinux_client',
+    'almalinux_client_secret',
+    'rabbitmq_default_user',
+    'rabbitmq_default_pass',
+)
+
+
+def get_default_credential_settings(
+    current: Optional[Settings] = None,
+) -> List[str]:
+    """Names of the settings still holding a development credential"""
+    current = current or settings
+    return [
+        name
+        for name in _DEFAULT_CREDENTIAL_SETTINGS
+        if getattr(current, name) == Settings.model_fields[name].default
+    ]
+
+
+_credentials_warned = False
+
+
+def warn_about_default_credentials(logger: logging.Logger):
+    """Logs, once per process, the settings left at a default credential"""
+    global _credentials_warned
+    if _credentials_warned:
+        return
+    _credentials_warned = True
+    names = get_default_credential_settings()
+    if names:
+        logger.warning(
+            'These settings are not configured and use the default '
+            'credentials of the development setup, which must not be '
+            'used in production: %s',
+            ', '.join(names),
+        )

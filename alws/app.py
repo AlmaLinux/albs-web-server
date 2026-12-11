@@ -11,7 +11,7 @@ from alws.auth.backend import BearerBackend, CookieBackend
 from alws.auth.oauth.almalinux import get_almalinux_oauth_client
 from alws.auth.oauth.github import get_github_oauth_client
 from alws.auth.schemas import UserRead
-from alws.config import settings
+from alws.config import settings, warn_about_default_credentials
 from alws.middlewares import handlers
 from alws.perms.enforcement import RequestPathMiddleware
 from alws.utils.limiter import limiter_shutdown, limiter_startup
@@ -19,6 +19,7 @@ from alws.utils.metrics import PrometheusMiddleware, metrics_app
 from alws.utils.sentry import sentry_init
 
 logging.basicConfig(level=settings.logging_level)
+warn_about_default_credentials(logging.getLogger(__name__))
 
 ROUTERS = [
     importlib.import_module(f'alws.routers.{module}')
