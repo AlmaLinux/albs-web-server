@@ -622,15 +622,35 @@ async def complete_sign_task(
 
     logging.info("Start processing task %s", sign_task_id)
     async with open_async_session(key=get_async_db_key()) as db:
+        sign_tasks = await db.execute(
+            select(models.SignTask)
+            .where(models.SignTask.id == sign_task_id)
+            .options(selectinload(models.SignTask.sign_key))
+        )
+        sign_task = sign_tasks.scalars().first()
+        # The task, not the report, says which build and key are signed
+        build_id = sign_task.build_id
+        if payload.build_id != build_id:
+            logging.error(
+                "Sign task %s is for build %s, but build %s is reported",
+                sign_task_id,
+                build_id,
+                payload.build_id,
+            )
+            sign_task.error_message = (
+                f"Reported build {payload.build_id} does not match "
+                f"the task build {build_id}"
+            )
+            return await __failed_post_processing(sign_task, stats)
         builds = await db.execute(
             select(models.Build)
-            .where(models.Build.id == payload.build_id)
+            .where(models.Build.id == build_id)
             .options(selectinload(models.Build.repos))
         )
         build = builds.scalars().first()
         source_rpms = await db.execute(
             select(models.SourceRpm)
-            .where(models.SourceRpm.build_id == payload.build_id)
+            .where(models.SourceRpm.build_id == build_id)
             .options(
                 selectinload(models.SourceRpm.artifact).selectinload(
                     models.BuildTaskArtifact.build_task,
@@ -640,7 +660,7 @@ async def complete_sign_task(
         source_rpms = source_rpms.scalars().all()
         binary_rpms = await db.execute(
             select(models.BinaryRpm)
-            .where(models.BinaryRpm.build_id == payload.build_id)
+            .where(models.BinaryRpm.build_id == build_id)
             .options(
                 selectinload(models.BinaryRpm.artifact).selectinload(
                     models.BuildTaskArtifact.build_task,
@@ -658,18 +678,12 @@ async def complete_sign_task(
             similar_rpms_mapping[rpm.artifact.name].append(rpm)
         modified_items = []
         repo_mapping = await __get_build_repos(
-            db, payload.build_id, build=build
+            db, build_id, build=build
         )
         pulp_client = PulpClient(
             settings.pulp_host, settings.pulp_user, settings.pulp_password
         )
         sign_failed = False
-        sign_tasks = await db.execute(
-            select(models.SignTask)
-            .where(models.SignTask.id == sign_task_id)
-            .options(selectinload(models.SignTask.sign_key))
-        )
-        sign_task = sign_tasks.scalars().first()
 
         if not payload.success:
             sign_task.status = SignStatus.FAILED
@@ -692,6 +706,17 @@ async def complete_sign_task(
                         package.name,
                         package.fingerprint,
                         sign_task.sign_key.fingerprint,
+                    )
+                    sign_failed = True
+                    break
+            build_artifact_ids = {rpm.artifact.id for rpm in all_rpms}
+            for package in payload.packages:
+                if package.id not in build_artifact_ids:
+                    logging.error(
+                        "Package %s (%s) is not a package of build %s",
+                        package.name,
+                        package.id,
+                        build_id,
                     )
                     sign_failed = True
                     break

@@ -1,149 +1,151 @@
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import models
 from alws.constants import SignStatus
-from alws.crud.sign_task import get_available_sign_task
-from alws.schemas.sign_schema import AvailableSignTask
+from alws.crud.sign_task import (
+    complete_sign_task,
+    get_available_sign_task,
+)
+from alws.schemas.sign_schema import AvailableSignTask, SignTaskComplete
 from tests.constants import ADMIN_USER_ID
+
+
+@pytest.fixture
+async def multi_platform_sign_task(
+    async_session: AsyncSession,
+    base_platform: models.Platform,
+    sign_key: models.SignKey,
+):
+    second_platform = models.Platform(
+        name="Test-Sign-Platform",
+        type="rpm",
+        distr_type="rhel",
+        distr_version="10",
+        test_dist_name="test",
+        arch_list=["x86_64"],
+        data={},
+    )
+    async_session.add(second_platform)
+    await async_session.flush()
+
+    repos = [
+        models.Repository(
+            name=f"test-sign-repo-{platform.id}-{arch}",
+            arch=arch,
+            url=f"http://example.com/{platform.id}-{arch}/",
+            type="rpm",
+            debug=False,
+            production=False,
+            platform_id=platform.id,
+        )
+        for platform in (base_platform, second_platform)
+        for arch in ("src", "x86_64")
+    ]
+    build = models.Build(
+        owner_id=ADMIN_USER_ID,
+        mock_options={},
+        repos=repos,
+    )
+    build_tasks = {}
+    for platform in (base_platform, second_platform):
+        ref = models.BuildTaskRef(url="http://example.com/test.git")
+        async_session.add(ref)
+        await async_session.flush()
+        build_task = models.BuildTask(
+            build=build,
+            platform_id=platform.id,
+            ref_id=ref.id,
+            status=0,
+            index=0,
+            arch="x86_64",
+            mock_options={},
+        )
+        build_tasks[platform.id] = build_task
+        async_session.add(build_task)
+    async_session.add(build)
+    await async_session.flush()
+
+    source_rpms = []
+    binary_rpms = []
+    artifacts = []
+    for platform in (base_platform, second_platform):
+        build_task = build_tasks[platform.id]
+        src_artifact = models.BuildTaskArtifact(
+            build_task_id=build_task.id,
+            name=f"test-package-{platform.id}-1.0-1.src.rpm",
+            type="rpm",
+            href=f"test-src-href-{platform.id}",
+            meta={"sha256": f"{platform.id:064x}"},
+        )
+        binary_artifact = models.BuildTaskArtifact(
+            build_task_id=build_task.id,
+            name=f"test-package-{platform.id}-1.0-1.x86_64.rpm",
+            type="rpm",
+            href=f"test-binary-href-{platform.id}",
+            meta={"sha256": f"{platform.id:063x}f"},
+        )
+        artifacts.extend([src_artifact, binary_artifact])
+        async_session.add_all([src_artifact, binary_artifact])
+        await async_session.flush()
+        source_rpm = models.SourceRpm(
+            build_id=build.id,
+            artifact_id=src_artifact.id,
+        )
+        async_session.add(source_rpm)
+        await async_session.flush()
+        binary_rpm = models.BinaryRpm(
+            build_id=build.id,
+            artifact_id=binary_artifact.id,
+            source_rpm_id=source_rpm.id,
+        )
+        async_session.add(binary_rpm)
+        source_rpms.append(source_rpm)
+        binary_rpms.append(binary_rpm)
+
+    sign_task = models.SignTask(
+        build_id=build.id,
+        sign_key_id=sign_key.id,
+        status=SignStatus.IDLE,
+    )
+    async_session.add(sign_task)
+    await async_session.commit()
+
+    yield {
+        "sign_key": sign_key,
+        "platforms": (base_platform, second_platform),
+        "build": build,
+        "artifacts": artifacts,
+        "sign_task": sign_task,
+    }
+
+    repo_ids = [repo.id for repo in repos]
+    await async_session.execute(delete(models.BinaryRpm))
+    await async_session.execute(delete(models.SourceRpm))
+    await async_session.execute(delete(models.BuildTaskArtifact))
+    await async_session.execute(delete(models.SignTask))
+    await async_session.execute(delete(models.BuildTask))
+    await async_session.execute(delete(models.BuildTaskRef))
+    await async_session.execute(delete(models.BuildRepo))
+    await async_session.execute(
+        delete(models.Repository).where(
+            models.Repository.id.in_(repo_ids)
+        )
+    )
+    await async_session.execute(
+        delete(models.Build).where(models.Build.id == build.id)
+    )
+    await async_session.execute(
+        delete(models.Platform).where(
+            models.Platform.id == second_platform.id
+        )
+    )
+    await async_session.commit()
 
 
 @pytest.mark.anyio
 class TestGetAvailableSignTask:
-
-    @pytest.fixture
-    async def multi_platform_sign_task(
-        self,
-        async_session: AsyncSession,
-        base_platform: models.Platform,
-        sign_key: models.SignKey,
-    ):
-        second_platform = models.Platform(
-            name="Test-Sign-Platform",
-            type="rpm",
-            distr_type="rhel",
-            distr_version="10",
-            test_dist_name="test",
-            arch_list=["x86_64"],
-            data={},
-        )
-        async_session.add(second_platform)
-        await async_session.flush()
-
-        repos = [
-            models.Repository(
-                name=f"test-sign-repo-{platform.id}-{arch}",
-                arch=arch,
-                url=f"http://example.com/{platform.id}-{arch}/",
-                type="rpm",
-                debug=False,
-                production=False,
-                platform_id=platform.id,
-            )
-            for platform in (base_platform, second_platform)
-            for arch in ("src", "x86_64")
-        ]
-        build = models.Build(
-            owner_id=ADMIN_USER_ID,
-            mock_options={},
-            repos=repos,
-        )
-        build_tasks = {}
-        for platform in (base_platform, second_platform):
-            ref = models.BuildTaskRef(url="http://example.com/test.git")
-            async_session.add(ref)
-            await async_session.flush()
-            build_task = models.BuildTask(
-                build=build,
-                platform_id=platform.id,
-                ref_id=ref.id,
-                status=0,
-                index=0,
-                arch="x86_64",
-                mock_options={},
-            )
-            build_tasks[platform.id] = build_task
-            async_session.add(build_task)
-        async_session.add(build)
-        await async_session.flush()
-
-        source_rpms = []
-        binary_rpms = []
-        artifacts = []
-        for platform in (base_platform, second_platform):
-            build_task = build_tasks[platform.id]
-            src_artifact = models.BuildTaskArtifact(
-                build_task_id=build_task.id,
-                name=f"test-package-{platform.id}-1.0-1.src.rpm",
-                type="rpm",
-                href=f"test-src-href-{platform.id}",
-                meta={"sha256": f"{platform.id:064x}"},
-            )
-            binary_artifact = models.BuildTaskArtifact(
-                build_task_id=build_task.id,
-                name=f"test-package-{platform.id}-1.0-1.x86_64.rpm",
-                type="rpm",
-                href=f"test-binary-href-{platform.id}",
-                meta={"sha256": f"{platform.id:063x}f"},
-            )
-            artifacts.extend([src_artifact, binary_artifact])
-            async_session.add_all([src_artifact, binary_artifact])
-            await async_session.flush()
-            source_rpm = models.SourceRpm(
-                build_id=build.id,
-                artifact_id=src_artifact.id,
-            )
-            async_session.add(source_rpm)
-            await async_session.flush()
-            binary_rpm = models.BinaryRpm(
-                build_id=build.id,
-                artifact_id=binary_artifact.id,
-                source_rpm_id=source_rpm.id,
-            )
-            async_session.add(binary_rpm)
-            source_rpms.append(source_rpm)
-            binary_rpms.append(binary_rpm)
-
-        sign_task = models.SignTask(
-            build_id=build.id,
-            sign_key_id=sign_key.id,
-            status=SignStatus.IDLE,
-        )
-        async_session.add(sign_task)
-        await async_session.commit()
-
-        yield {
-            "sign_key": sign_key,
-            "platforms": (base_platform, second_platform),
-            "build": build,
-            "artifacts": artifacts,
-            "sign_task": sign_task,
-        }
-
-        repo_ids = [repo.id for repo in repos]
-        await async_session.execute(delete(models.BinaryRpm))
-        await async_session.execute(delete(models.SourceRpm))
-        await async_session.execute(delete(models.BuildTaskArtifact))
-        await async_session.execute(delete(models.SignTask))
-        await async_session.execute(delete(models.BuildTask))
-        await async_session.execute(delete(models.BuildTaskRef))
-        await async_session.execute(delete(models.BuildRepo))
-        await async_session.execute(
-            delete(models.Repository).where(
-                models.Repository.id.in_(repo_ids)
-            )
-        )
-        await async_session.execute(
-            delete(models.Build).where(models.Build.id == build.id)
-        )
-        await async_session.execute(
-            delete(models.Platform).where(
-                models.Platform.id == second_platform.id
-            )
-        )
-        await async_session.commit()
-
     async def test_payload_contains_platform_info(
         self,
         async_session: AsyncSession,
@@ -257,3 +259,110 @@ class TestGetAvailableSignTask:
         assert payload == {}
         await async_session.refresh(sign_task)
         assert sign_task.status == SignStatus.FAILED
+
+
+def _signed_packages(artifacts, fingerprint):
+    return [
+        {
+            "id": artifact.id,
+            "name": artifact.name,
+            "arch": "src" if artifact.name.endswith(".src.rpm") else "x86_64",
+            "type": "rpm",
+            "href": f"/pulp/api/v3/artifacts/{artifact.id}/",
+            "fingerprint": fingerprint,
+            "sha256": artifact.meta["sha256"],
+        }
+        for artifact in artifacts
+    ]
+
+
+@pytest.mark.anyio
+class TestCompleteSignTask:
+    """Completion reports are checked against the task they complete."""
+
+    async def _assert_task_failed(self, async_session, data):
+        async def fresh(model, obj_id):
+            result = await async_session.execute(
+                select(model)
+                .where(model.id == obj_id)
+                .execution_options(populate_existing=True)
+            )
+            return result.scalars().one()
+
+        sign_task = await fresh(models.SignTask, data["sign_task"].id)
+        build = await fresh(models.Build, data["build"].id)
+        assert sign_task.status == SignStatus.FAILED
+        assert not build.signed
+        for artifact in data["artifacts"]:
+            artifact = await fresh(models.BuildTaskArtifact, artifact.id)
+            assert artifact.sign_key_id is None
+            assert artifact.href.startswith("test-")
+
+    async def test_wrong_key_fingerprint_fails_task(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+    ):
+        data = multi_platform_sign_task
+        assert data["sign_key"].fingerprint != "F" * 40
+        payload = SignTaskComplete(
+            build_id=data["build"].id,
+            success=True,
+            packages=_signed_packages(data["artifacts"], "F" * 40),
+        )
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        await self._assert_task_failed(async_session, data)
+
+    async def test_other_build_fails_task(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+    ):
+        data = multi_platform_sign_task
+        other_build = models.Build(owner_id=ADMIN_USER_ID, mock_options={})
+        async_session.add(other_build)
+        await async_session.commit()
+        payload = SignTaskComplete(
+            build_id=other_build.id,
+            success=True,
+            packages=[],
+        )
+        try:
+            await complete_sign_task(data["sign_task"].id, payload)
+
+            await self._assert_task_failed(async_session, data)
+            signed = await async_session.scalar(
+                select(models.Build.signed).where(
+                    models.Build.id == other_build.id
+                )
+            )
+            assert not signed
+        finally:
+            await async_session.execute(
+                delete(models.Build).where(
+                    models.Build.id == other_build.id
+                )
+            )
+            await async_session.commit()
+
+    async def test_package_outside_build_fails_task(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+    ):
+        data = multi_platform_sign_task
+        packages = _signed_packages(
+            data["artifacts"], data["sign_key"].fingerprint
+        )
+        packages[0]["id"] = max(a.id for a in data["artifacts"]) + 1000
+        payload = SignTaskComplete(
+            build_id=data["build"].id,
+            success=True,
+            packages=packages,
+        )
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        await self._assert_task_failed(async_session, data)
