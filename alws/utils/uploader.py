@@ -15,7 +15,13 @@ from sqlalchemy.orm import selectinload
 from alws import models
 from alws.config import settings
 from alws.errors import UploadError
-from alws.pulp_models import CoreContent, RpmModulemd, RpmModulemdDefaults
+from alws.pulp_models import (
+    CoreContent,
+    CoreRepository,
+    CoreRepositoryContent,
+    RpmModulemd,
+    RpmModulemdDefaults,
+)
 from alws.utils.modularity import IndexWrapper
 from alws.utils.pulp_client import PulpClient
 from alws.utils.pulp_utils import (
@@ -53,10 +59,36 @@ class MetadataUploader:
         await self.pulp.create_rpm_publication(repo_href)
         logging.info("Comps file upload has been finished")
 
+    @staticmethod
+    def get_other_module_repos(
+        pulp_session,
+        pulp_module: RpmModulemd,
+        repo_href: typing.Optional[str],
+    ) -> typing.List[str]:
+        """
+        Returns the names of the repositories, other than the given one,
+        that contain the module in any of their versions.
+        """
+        query = (
+            select(CoreRepository.name)
+            .join(
+                CoreRepositoryContent,
+                CoreRepositoryContent.repository_id == CoreRepository.pulp_id,
+            )
+            .where(CoreRepositoryContent.content_id == pulp_module.content_ptr_id)
+            .distinct()
+        )
+        if repo_href:
+            query = query.where(
+                CoreRepository.pulp_id != get_uuid_from_pulp_href(repo_href)
+            )
+        return sorted(pulp_session.execute(query).scalars().all())
+
     async def upload_rpm_modules(
         self,
         module_content: str,
         dry_run: bool = False,
+        repo_href: typing.Optional[str] = None,
     ):
         db_modules = []
         module_hrefs = []
@@ -127,7 +159,27 @@ class MetadataUploader:
                         pulp_href=pulp_href,
                     )
                     db_modules.append(db_module)
+                elif (
+                    pulp_module.snippet == module_snippet
+                    and pulp_module.description == module.description
+                ):
+                    logging.info("Module is already present in Pulp")
+                    pulp_href = f'/pulp/api/v3/content/rpm/modulemds/{pulp_module.content_ptr_id}/'
                 else:
+                    # A module in Pulp is shared by every repository that
+                    # contains it, changing it would change them all
+                    other_repos = self.get_other_module_repos(
+                        pulp_session, pulp_module, repo_href
+                    )
+                    if other_repos:
+                        raise UploadError(
+                            f"Module {pulp_module.nsvca} already exists in "
+                            f"other repositories ({', '.join(other_repos)}) "
+                            f"with different metadata, it cannot be changed "
+                            f"from {self.repo_name}. Upload it with a new "
+                            f"version or context instead.",
+                            status=status.HTTP_409_CONFLICT,
+                        )
                     if dry_run:
                         logging.info("DRY_RUN: Updating existing module in Pulp")
                         continue
@@ -189,6 +241,7 @@ class MetadataUploader:
         db_modules, module_hrefs, defaults_hrefs = await self.upload_rpm_modules(
             module_content,
             dry_run,
+            repo_href=repo_href,
         )
         if db_modules and not dry_run:
             self.session.add_all(db_modules)
@@ -284,6 +337,8 @@ class MetadataUploader:
                 updated_metadata.append("comps.xml")
         except ClientResponseError as exc:
             raise UploadError(exc.message, exc.status)
+        except UploadError:
+            raise
         except Exception as exc:
             raise UploadError(str(exc))
         return updated_metadata

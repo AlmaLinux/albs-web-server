@@ -12,6 +12,7 @@ def upload_rpm_modules(monkeypatch):
         _,
         module_content: str,
         dry_run: bool = False,
+        repo_href=None,
     ):
         db_modules = []
         module_hrefs = []
