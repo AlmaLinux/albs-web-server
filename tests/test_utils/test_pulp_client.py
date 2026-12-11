@@ -103,3 +103,39 @@ async def test_update_rpm_repository(pulp_requests):
     )
     assert pulp_requests == [('PATCH', repo_href, {'layout': 'flat'})]
     assert task['pulp_href'] == TASK_HREF
+
+
+@pytest.mark.anyio
+async def test_get_rpm_distro_matches_the_whole_name(monkeypatch):
+    """
+    A legacy product repository name is contained in the name of the
+    same repository of another product with the ID prefix, which must
+    not be taken for it.
+    """
+    distros = [
+        {
+            'name': '42-alice-tools-almalinux-8-x86_64-dr-distro',
+            'base_url': 'http://pulp/content/copr/42-alice-tools/',
+        },
+    ]
+
+    async def request(_, method, endpoint, params=None, **kwargs):
+        # filters the way the Pulp API does
+        params = params or {}
+        results = [
+            distro for distro in distros
+            if ('name' not in params or distro['name'] == params['name'])
+            and params.get('name__contains', '') in distro['name']
+        ]
+        return {'count': len(results), 'results': results}
+
+    monkeypatch.setattr(PulpClient, 'request', request)
+    pulp_client = make_pulp_client()
+
+    assert await pulp_client.get_rpm_distro(
+        'alice-tools-almalinux-8-x86_64-dr-distro'
+    ) is None
+    distro = await pulp_client.get_rpm_distro(
+        '42-alice-tools-almalinux-8-x86_64-dr-distro'
+    )
+    assert distro == distros[0]
