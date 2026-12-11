@@ -92,8 +92,8 @@ async def get_releases(
     # Anything below the first page is a bad value rather than a request for
     # every release, so clamp it instead of falling through to the
     # unpaginated branch or building a negative OFFSET below. `None` keeps
-    # meaning "no pagination", which is what GET /releases/ passes when
-    # pageNumber is omitted.
+    # meaning "no pagination" for internal callers; GET /releases/ always
+    # passes a page.
     if page_number is not None and page_number < 1:
         page_number = 1
 

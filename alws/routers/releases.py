@@ -41,18 +41,10 @@ async def _check_release_permission(
 
 
 # TODO: add pulp db loader
-@public_router.get(
-    "/",
-    response_model=typing.Union[
-        typing.List[release_schema.Release], release_schema.ReleaseResponse
-    ],
-)
+@public_router.get("/", response_model=release_schema.ReleaseResponse)
 async def get_releases(
-    # Omitting pageNumber returns the bare list[Release] of every matching
-    # release, while passing it returns a ReleaseResponse page. Defaulting it
-    # would change the response shape for API consumers that rely on the
-    # array, so the unpaginated contract stays as it is.
-    pageNumber: typing.Optional[int] = None,
+    # Each release carries its whole plan, so the list is always paginated.
+    pageNumber: int,
     product_id: typing.Optional[int] = None,
     platform_id: typing.Optional[int] = None,
     status: typing.Optional[int] = None,

@@ -24,7 +24,9 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
         self,
     ):
         self.headers = {}
-        response = await self.make_request("get", "/api/v1/releases/")
+        response = await self.make_request(
+            "get", "/api/v1/releases/?pageNumber=1"
+        )
         message = f"Cannot retrieve releases:\n{response.text}"
         assert response.status_code == self.status_codes.HTTP_200_OK, message
 
@@ -228,15 +230,11 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
     ):
         response = await self.make_request(
             "get",
-            "/api/v1/releases/",
+            f"/api/v1/releases/?pageNumber=1&product_id={base_product.id}",
         )
         message = f"Cannot retrieve releases:\n{response.text}"
         assert response.status_code == self.status_codes.HTTP_200_OK, message
-        release_id = next(
-            row
-            for row in response.json()
-            if row["product"]["id"] == base_product.id
-        )["id"]
+        release_id = response.json()["releases"][0]["id"]
         response = await self.make_request(
             "post",
             f"/api/v1/releases/{release_id}/commit/",
@@ -338,15 +336,11 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
     ):
         response = await self.make_request(
             "get",
-            "/api/v1/releases/",
+            f"/api/v1/releases/?pageNumber=1&product_id={user_product.id}",
         )
         message = f"Cannot retrieve releases:\n{response.text}"
         assert response.status_code == self.status_codes.HTTP_200_OK, message
-        release_id = next(
-            row
-            for row in response.json()
-            if row["product"]["id"] == user_product.id
-        )["id"]
+        release_id = response.json()["releases"][0]["id"]
         response = await self.make_request(
             "post",
             f"/api/v1/releases/{release_id}/commit/",
@@ -369,9 +363,9 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
         self.headers = {}
         response = await self.make_request(
             "get",
-            "/api/v1/releases/",
+            "/api/v1/releases/?pageNumber=1",
         )
-        release_id = response.json()[0]["id"]
+        release_id = response.json()["releases"][0]["id"]
         response = await self.make_request(
             "get",
             f"/api/v1/releases/{release_id}/",
@@ -385,9 +379,9 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
         self.headers = {}
         response = await self.make_request(
             "get",
-            "/api/v1/releases/",
+            "/api/v1/releases/?pageNumber=1",
         )
-        release = response.json()[0]
+        release = response.json()["releases"][0]
         build_id = release["build_ids"][0]
         response = await self.make_request(
             "get",
@@ -410,15 +404,11 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
     ):
         response = await self.make_request(
             "get",
-            "/api/v1/releases/",
+            f"/api/v1/releases/?pageNumber=1&product_id={base_product.id}",
         )
         message = f"Cannot retrieve releases:\n{response.text}"
         assert response.status_code == self.status_codes.HTTP_200_OK, message
-        release_id = next(
-            row
-            for row in response.json()
-            if row["product"]["id"] == base_product.id
-        )["id"]
+        release_id = response.json()["releases"][0]["id"]
         await revert_release(async_session, release_id, self.user_id)
         await async_session.commit()
         response = await self.make_request(
@@ -474,15 +464,11 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
     ):
         response = await self.make_request(
             "get",
-            "/api/v1/releases/",
+            f"/api/v1/releases/?pageNumber=1&product_id={user_product.id}",
         )
         message = f"Cannot retrieve releases:\n{response.text}"
         assert response.status_code == self.status_codes.HTTP_200_OK, message
-        release_id = next(
-            row
-            for row in response.json()
-            if row["product"]["id"] == user_product.id
-        )["id"]
+        release_id = response.json()["releases"][0]["id"]
         await revert_release(async_session, release_id, self.user_id)
         await async_session.commit()
         response = await self.make_request(
@@ -518,10 +504,10 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
 
 
 class TestReleasesPagination(BaseAsyncTestCase):
-    """GET /releases/ keeps both of its response shapes.
+    """GET /releases/ only returns ReleaseResponse pages.
 
-    Omitting pageNumber returns the bare list of every matching release, which
-    API consumers rely on; passing it returns a ReleaseResponse page.
+    Every release carries its whole plan, so the unpaginated list is gone and
+    pageNumber is mandatory.
     """
 
     RELEASE_COUNT = 12
@@ -568,24 +554,20 @@ class TestReleasesPagination(BaseAsyncTestCase):
         await async_session.commit()
         return platform.id
 
-    async def test_releases_without_page_returns_full_list(
+    async def test_releases_require_page_number(
         self,
         isolated_releases: int,
     ):
+        self.headers = {}
         response = await self.make_request(
             "get",
             f"/api/v1/releases/?platform_id={isolated_releases}",
         )
-        message = f"Cannot retrieve releases:\n{response.text}"
-        assert response.status_code == self.status_codes.HTTP_200_OK, message
-        payload = response.json()
-
-        message = (
-            "Omitting pageNumber must keep returning a bare list of "
-            f"releases, got {type(payload).__name__}"
-        )
-        assert isinstance(payload, list), message
-        assert len(payload) == self.RELEASE_COUNT
+        message = f"Unpaginated release list was served:\n{response.text}"
+        assert (
+            response.status_code
+            == self.status_codes.HTTP_422_UNPROCESSABLE_ENTITY
+        ), message
 
     async def test_releases_with_page_returns_one_page(
         self,
