@@ -1464,6 +1464,11 @@ class GenKeyTask(Base):
         sqlalchemy.ForeignKey("products.id"),
         nullable=False,
     )
+    # When a sign node took the task, see
+    # alws.crud.sign_task.requeue_stale_gen_key_tasks()
+    ts: Mapped[Optional[datetime.datetime]] = mapped_column(
+        sqlalchemy.DateTime, nullable=True
+    )
     # ID of the service token the task was handed out to, see
     # alws.auth.service_tokens. NULL when it was taken with a token that
     # has no ID.

@@ -145,6 +145,16 @@ class Settings(BaseSettings):
     # the test system has a token with an ID.
     service_token_required: bool = False
 
+    # Minutes after which a sign task, or a community key generation task,
+    # taken by a sign node and not completed is handed out again. Sign
+    # nodes don't ping their tasks the way build nodes do, so the time
+    # must cover the signing of the largest build, every package of which
+    # a sign task downloads, signs and uploads in one go. Completing a sign
+    # task pushes its time 2 hours ahead, for the processing of the
+    # result. See alws.crud.sign_task.requeue_stale_sign_tasks().
+    sign_task_timeout_minutes: int = 12 * 60
+    gen_key_task_timeout_minutes: int = 2 * 60
+
     logging_level: Optional[str] = 'INFO'
 
     frontend_baseurl: Annotated[str, Field(validate_default=True)] = (

@@ -1,3 +1,4 @@
+import datetime
 import typing
 import uuid
 
@@ -15,6 +16,7 @@ from alws.auth.service_tokens import (
 )
 from alws.config import settings
 from alws.constants import GenKeyStatus, SignStatus
+from alws.crud import sign_task as sign_task_crud
 from alws.dependencies import get_async_db_key
 from alws.utils import jwt_utils
 from tests.constants import ADMIN_USER_ID
@@ -385,6 +387,127 @@ class TestServiceTokens(BaseAsyncTestCase):
             await async_session.execute(
                 delete(models.GenKeyTask).where(
                     models.GenKeyTask.id.in_([task.id for task in tasks])
+                )
+            )
+            await async_session.commit()
+
+
+class TestStaleSignTasks(BaseAsyncTestCase):
+    """
+    Sign nodes don't ping their tasks: a sign or key generation task taken
+    and never completed has to be handed out again after a while.
+    """
+
+    async def test_stale_sign_task_is_requeued(
+        self,
+        async_session: AsyncSession,
+        regular_build: models.Build,
+        sign_key: models.SignKey,
+    ):
+        now = datetime.datetime.utcnow()
+        timeout = datetime.timedelta(minutes=settings.sign_task_timeout_minutes)
+        times = {
+            'stale': now - timeout - datetime.timedelta(minutes=1),
+            'running': now - timeout + datetime.timedelta(minutes=5),
+            'untimed': None,
+        }
+        tasks = {
+            name: models.SignTask(
+                build_id=regular_build.id,
+                sign_key_id=sign_key.id,
+                status=SignStatus.IN_PROGRESS,
+                claimed_by=f'gone-{name}',
+                ts=ts,
+            )
+            for name, ts in times.items()
+        }
+        async_session.add_all(tasks.values())
+        await async_session.commit()
+        claimer = f'sign-node-{uuid.uuid4()}'
+        try:
+            await sign_task_crud.get_available_sign_task(
+                async_session, [sign_key.keyid], claimed_by=claimer
+            )
+            await async_session.commit()
+            async_session.expire_all()
+            for name, task in tasks.items():
+                await async_session.refresh(task)
+            stale = tasks['stale']
+            # Back in the queue and no longer bound to the token that took
+            # it: either still waiting, or taken again by the caller
+            assert stale.claimed_by in (None, claimer)
+            if stale.claimed_by is None:
+                assert stale.status == SignStatus.IDLE
+            for name in ('running', 'untimed'):
+                assert tasks[name].status == SignStatus.IN_PROGRESS, name
+                assert tasks[name].claimed_by == f'gone-{name}', name
+            claimed_ts = (
+                await async_session.execute(
+                    select(models.SignTask.ts).where(
+                        models.SignTask.claimed_by == claimer
+                    )
+                )
+            ).scalar_one()
+            assert claimed_ts >= now
+        finally:
+            await async_session.execute(
+                delete(models.SignTask).where(
+                    models.SignTask.id.in_([t.id for t in tasks.values()])
+                )
+            )
+            await async_session.execute(
+                update(models.SignTask)
+                .where(models.SignTask.claimed_by == claimer)
+                .values(status=SignStatus.IDLE, claimed_by=None, ts=None)
+            )
+            await async_session.commit()
+
+    async def test_stale_gen_key_task_is_handed_out_again(
+        self,
+        async_session: AsyncSession,
+        user_product: models.Product,
+    ):
+        token_a, token_a_id = await new_token(async_session, 'gen-key-stale-a')
+        token_b, token_b_id = await new_token(async_session, 'gen-key-stale-b')
+        timeout = datetime.timedelta(
+            minutes=settings.gen_key_task_timeout_minutes
+        )
+        task = models.GenKeyTask(
+            product_id=user_product.id,
+            status=GenKeyStatus.IN_PROGRESS,
+            claimed_by=token_a_id,
+            ts=(
+                datetime.datetime.utcnow()
+                - timeout
+                - datetime.timedelta(minutes=1)
+            ),
+        )
+        async_session.add(task)
+        await async_session.commit()
+        endpoint = '/api/v1/sign-tasks/community/get_gen_sign_key_task/'
+        try:
+            response = await call('post', endpoint, token_b)
+            assert response.status_code == 200, response.text
+            assert response.json().get('id') == task.id
+            await async_session.refresh(task)
+            assert task.status == GenKeyStatus.IN_PROGRESS
+            assert task.claimed_by == token_b_id
+            # Taken again just now: not handed out a third time
+            response = await call('post', endpoint, token_a)
+            assert response.status_code == 200, response.text
+            assert response.json() == {}
+            # The node that took it first can't complete it any more
+            response = await call(
+                'post',
+                f'/api/v1/sign-tasks/community/{task.id}/complete/',
+                token_a,
+                {'success': False, 'error_message': 'late'},
+            )
+            assert response.status_code == 403, response.text
+        finally:
+            await async_session.execute(
+                delete(models.GenKeyTask).where(
+                    models.GenKeyTask.id == task.id
                 )
             )
             await async_session.commit()
