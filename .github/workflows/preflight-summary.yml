@@ -24,7 +24,25 @@ jobs:
           run_id: ${{ github.event.workflow_run.id }}
 
       - name: Load Environment
-        run: cat environment.txt | tee -a $GITHUB_ENV
+        # The artifacts come from a pull_request run, which may be from a
+        # fork: read only the PR number from them, check that it is a
+        # number and that the PR is the one the run was for, and never pass
+        # the file contents to GITHUB_ENV as they are
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          pr_number=$(sed -n 's/^PR_NUMBER=//p' environment.txt 2>/dev/null | head -n 1)
+          if [[ ! $pr_number =~ ^[1-9][0-9]{0,9}$ ]]; then
+            echo "::error::Invalid PR number in the Preflight artifacts"
+            exit 1
+          fi
+          pr_head_sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr_number" --jq .head.sha)
+          if [[ $pr_head_sha != "$HEAD_SHA" ]]; then
+            echo "::warning::PR #$pr_number is not at the commit Preflight ran for, skipping the summary"
+            exit 0
+          fi
+          echo "PR_NUMBER=$pr_number" >> "$GITHUB_ENV"
 
       - name: Generate Test Summary
         if: ${{ hashFiles('pytest-report.xml') != '' }}
@@ -78,6 +96,7 @@ jobs:
           } > preflight-report.md
 
       - name: Comment PR
+        if: ${{ env.PR_NUMBER != '' }}
         # https://github.com/marketplace/actions/comment-pull-request
         uses: thollander/actions-comment-pull-request@v2
         with:
