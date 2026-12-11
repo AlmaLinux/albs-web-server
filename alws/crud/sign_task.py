@@ -75,11 +75,11 @@ def __get_package_url(base_url: str, package_name: str) -> str:
 
 async def get_sign_tasks(
     db: AsyncSession,
-    build_id: typing.Optional[int] = None,
+    build_id: int,
 ) -> typing.List[models.SignTask]:
-    query = select(models.SignTask)
-    if build_id:
-        query = query.where(models.SignTask.build_id == build_id)
+    query = select(models.SignTask).where(
+        models.SignTask.build_id == build_id
+    )
     query = query.options(selectinload(models.SignTask.sign_key))
     result = await db.execute(query)
     return result.scalars().all()

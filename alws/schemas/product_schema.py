@@ -31,7 +31,9 @@ class Product(BaseModel):
     name: str
     title: typing.Optional[str] = None
     description: typing.Optional[str] = None
+    # public reads return only the newest builds, builds_count counts all
     builds: typing.List[ProductBuild] = []
+    builds_count: typing.Optional[int] = None
     repositories: typing.List[Repository] = []
     platforms: typing.List[Platform] = []
     owner: PublicUser

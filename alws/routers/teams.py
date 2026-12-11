@@ -1,5 +1,3 @@
-import typing
-
 from fastapi import (
     APIRouter,
     Depends,
@@ -29,17 +27,13 @@ public_router = APIRouter(
 )
 
 
-@public_router.get(
-    '/',
-    response_model=typing.Union[
-        typing.List[team_schema.Team], team_schema.TeamResponse
-    ],
-)
+@public_router.get('/', response_model=team_schema.TeamResponse)
 async def get_teams(
-    pageNumber: int = None,
+    pageNumber: int,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
 ):
-    return await teams.get_teams(db, page_number=pageNumber)
+    # get_teams() lists every team when the page is falsy
+    return await teams.get_teams(db, page_number=max(pageNumber, 1))
 
 
 @public_router.get('/{team_id}/', response_model=team_schema.Team)

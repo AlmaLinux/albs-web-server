@@ -32,7 +32,7 @@ public_router = APIRouter(
 
 @public_router.get('/', response_model=typing.List[sign_schema.SignTask])
 async def get_sign_tasks(
-    build_id: int = None,
+    build_id: int,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
 ):
     return await sign_task.get_sign_tasks(db, build_id=build_id)
