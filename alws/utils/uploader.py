@@ -60,14 +60,14 @@ class MetadataUploader:
         logging.info("Comps file upload has been finished")
 
     @staticmethod
-    def get_other_module_repos(
+    def get_other_content_repos(
         pulp_session,
-        pulp_module: RpmModulemd,
+        content_id,
         repo_href: typing.Optional[str],
     ) -> typing.List[str]:
         """
         Returns the names of the repositories, other than the given one,
-        that contain the module in any of their versions.
+        that contain the content in any of their versions.
         """
         query = (
             select(CoreRepository.name)
@@ -75,7 +75,7 @@ class MetadataUploader:
                 CoreRepositoryContent,
                 CoreRepositoryContent.repository_id == CoreRepository.pulp_id,
             )
-            .where(CoreRepositoryContent.content_id == pulp_module.content_ptr_id)
+            .where(CoreRepositoryContent.content_id == content_id)
             .distinct()
         )
         if repo_href:
@@ -83,6 +83,107 @@ class MetadataUploader:
                 CoreRepository.pulp_id != get_uuid_from_pulp_href(repo_href)
             )
         return sorted(pulp_session.execute(query).scalars().all())
+
+    async def upload_module_defaults(
+        self,
+        pulp_session,
+        index: IndexWrapper,
+        module,
+        dry_run: bool = False,
+        repo_href: typing.Optional[str] = None,
+    ) -> typing.Optional[str]:
+        """
+        Creates or updates the defaults of the module stream in Pulp and
+        returns their href, or None if the module has no defaults.
+        """
+        defaults_snippet = index.get_module_defaults_as_str(module.name)
+        default_profiles = index.get_module_default_profiles(
+            module.name, module.stream
+        )
+        if not defaults_snippet or not default_profiles:
+            return None
+        defaults_checksum = hashlib.sha256(
+            defaults_snippet.encode('utf-8')
+        ).hexdigest()
+        # Pulp keeps one copy of the same defaults, whatever their stream
+        identical_defaults = (
+            pulp_session.execute(
+                select(RpmModulemdDefaults).where(
+                    RpmModulemdDefaults.module == module.name,
+                    RpmModulemdDefaults.digest == defaults_checksum,
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if identical_defaults:
+            logging.info("Module defaults are already present in Pulp")
+            return (
+                f'/pulp/api/v3/content/rpm/modulemd_defaults/'
+                f'{identical_defaults.content_ptr_id}/'
+            )
+        pulp_defaults = (
+            pulp_session.execute(
+                select(RpmModulemdDefaults).where(
+                    RpmModulemdDefaults.module == module.name,
+                    RpmModulemdDefaults.stream == module.stream,
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if not pulp_defaults:
+            if dry_run:
+                logging.info(
+                    "DRY_RUN: Module defaults are not present in Pulp, "
+                    "creating"
+                )
+                return None
+            logging.info("Module defaults are not present in Pulp, creating")
+            return await self.pulp.create_module_defaults(
+                module.name,
+                module.stream,
+                default_profiles,
+                defaults_snippet,
+            )
+        # Module defaults in Pulp are shared by every repository that
+        # contains them, changing them would change them all
+        other_repos = self.get_other_content_repos(
+            pulp_session, pulp_defaults.content_ptr_id, repo_href
+        )
+        if other_repos:
+            raise UploadError(
+                f"Defaults of module {module.name}:{module.stream} already "
+                f"exist in other repositories ({', '.join(other_repos)}) "
+                f"with different metadata, they cannot be changed from "
+                f"{self.repo_name}.",
+                status=status.HTTP_409_CONFLICT,
+            )
+        if dry_run:
+            logging.info("DRY_RUN: Updating existing module defaults in Pulp")
+            return None
+        logging.info("Updating existing module defaults in Pulp")
+        pulp_session.execute(
+            update(RpmModulemdDefaults)
+            .where(
+                RpmModulemdDefaults.content_ptr_id
+                == pulp_defaults.content_ptr_id
+            )
+            .values(
+                profiles=default_profiles,
+                snippet=defaults_snippet,
+                digest=defaults_checksum,
+            )
+        )
+        pulp_session.execute(
+            update(CoreContent)
+            .where(CoreContent.pulp_id == pulp_defaults.content_ptr_id)
+            .values(pulp_last_updated=datetime.datetime.now())
+        )
+        return (
+            f'/pulp/api/v3/content/rpm/modulemd_defaults/'
+            f'{pulp_defaults.content_ptr_id}/'
+        )
 
     async def upload_rpm_modules(
         self,
@@ -96,8 +197,6 @@ class MetadataUploader:
         _index = IndexWrapper.from_template(module_content)
         with open_session('pulp') as pulp_session:
             for module in _index.iter_modules():
-                defaults_snippet = _index.get_module_defaults_as_str(module.name)
-                defaults_checksum = hashlib.sha256(defaults_snippet.encode('utf-8')).hexdigest()
                 pulp_module = (
                     pulp_session.execute(
                         select(RpmModulemd).where(
@@ -111,54 +210,35 @@ class MetadataUploader:
                     .scalars()
                     .first()
                 )
-                conditions = [
-                    (
-                        RpmModulemdDefaults.module == module.name,
-                        RpmModulemdDefaults.digest == defaults_checksum,
-                    ),
-                    (
-                        RpmModulemdDefaults.module == module.name,
-                        RpmModulemdDefaults.stream == module.stream,
-                    ),
-                    (RpmModulemdDefaults.module == module.name,),
-                ]
-                pulp_defaults = None
-                for cond in conditions:
-                    pulp_defaults = (
-                        pulp_session.execute(select(RpmModulemdDefaults).where(*cond))
-                        .scalars()
-                        .first()
-                    )
-                    if pulp_defaults:
-                        break
                 module_snippet = module.render()
+                pulp_href = None
                 if not pulp_module:
                     if dry_run:
                         logging.info("DRY_RUN: Module is not present in Pulp, creating")
-                        continue
-                    logging.info("Module is not present in Pulp, creating")
-                    pulp_href = await self.pulp.create_module(
-                        module_snippet,
-                        module.name,
-                        module.stream,
-                        module.context,
-                        module.arch,
-                        module.description,
-                        version=module.version,
-                        artifacts=module.get_rpm_artifacts(),
-                        dependencies=list(module.get_runtime_deps().values()),
-                        packages=[],
-                        profiles=module.get_profiles(),
-                    )
-                    db_module = models.RpmModule(
-                        name=module.name,
-                        stream=module.stream,
-                        context=module.context,
-                        arch=module.arch,
-                        version=str(module.version),
-                        pulp_href=pulp_href,
-                    )
-                    db_modules.append(db_module)
+                    else:
+                        logging.info("Module is not present in Pulp, creating")
+                        pulp_href = await self.pulp.create_module(
+                            module_snippet,
+                            module.name,
+                            module.stream,
+                            module.context,
+                            module.arch,
+                            module.description,
+                            version=module.version,
+                            artifacts=module.get_rpm_artifacts(),
+                            dependencies=list(module.get_runtime_deps().values()),
+                            packages=[],
+                            profiles=module.get_profiles(),
+                        )
+                        db_module = models.RpmModule(
+                            name=module.name,
+                            stream=module.stream,
+                            context=module.context,
+                            arch=module.arch,
+                            version=str(module.version),
+                            pulp_href=pulp_href,
+                        )
+                        db_modules.append(db_module)
                 elif (
                     pulp_module.snippet == module_snippet
                     and pulp_module.description == module.description
@@ -168,8 +248,8 @@ class MetadataUploader:
                 else:
                     # A module in Pulp is shared by every repository that
                     # contains it, changing it would change them all
-                    other_repos = self.get_other_module_repos(
-                        pulp_session, pulp_module, repo_href
+                    other_repos = self.get_other_content_repos(
+                        pulp_session, pulp_module.content_ptr_id, repo_href
                     )
                     if other_repos:
                         raise UploadError(
@@ -182,60 +262,33 @@ class MetadataUploader:
                         )
                     if dry_run:
                         logging.info("DRY_RUN: Updating existing module in Pulp")
-                        continue
-                    logging.info("Updating existing module in Pulp")
-                    pulp_session.execute(
-                        update(RpmModulemd)
-                        .where(RpmModulemd.content_ptr_id == pulp_module.content_ptr_id)
-                        .values(
-                            snippet=module_snippet,
-                            description=module.description,
+                    else:
+                        logging.info("Updating existing module in Pulp")
+                        pulp_session.execute(
+                            update(RpmModulemd)
+                            .where(RpmModulemd.content_ptr_id == pulp_module.content_ptr_id)
+                            .values(
+                                snippet=module_snippet,
+                                description=module.description,
+                            )
                         )
-                    )
-                    pulp_session.execute(
-                        update(CoreContent)
-                        .where(CoreContent.pulp_id == pulp_module.content_ptr_id)
-                        .values(pulp_last_updated=datetime.datetime.now())
-                    )
-                    pulp_href = f'/pulp/api/v3/content/rpm/modulemds/{pulp_module.content_ptr_id}/'
-                module_hrefs.append(pulp_href)
+                        pulp_session.execute(
+                            update(CoreContent)
+                            .where(CoreContent.pulp_id == pulp_module.content_ptr_id)
+                            .values(pulp_last_updated=datetime.datetime.now())
+                        )
+                        pulp_href = f'/pulp/api/v3/content/rpm/modulemds/{pulp_module.content_ptr_id}/'
+                if pulp_href:
+                    module_hrefs.append(pulp_href)
 
-                href = None
-                default_profiles = _index.get_module_default_profiles(module.name, module.stream)
-                if dry_run:
-                    if defaults_snippet and default_profiles:
-                        logging.info(
-                            "DRY_RUN: Creating or updating module defaults "
-                            "in Pulp"
-                        )
-                    continue
-                if not pulp_defaults and defaults_snippet and default_profiles:
-                    href = await self.pulp.create_module_defaults(
-                        module.name,
-                        module.stream,
-                        default_profiles,
-                        defaults_snippet,
-                    )
-                elif pulp_defaults and defaults_snippet and default_profiles:
-                    pulp_session.execute(
-                        update(RpmModulemdDefaults)
-                        .where(RpmModulemdDefaults.content_ptr_id == pulp_defaults.content_ptr_id)
-                        .values(
-                            profiles=default_profiles,
-                            snippet=defaults_snippet,
-                            digest=defaults_checksum,
-                        )
-                    )
-                    pulp_session.execute(
-                        update(CoreContent)
-                        .where(CoreContent.pulp_id == pulp_defaults.content_ptr_id)
-                        .values(pulp_last_updated=datetime.datetime.now())
-                    )
-                    href = (
-                        f'/pulp/api/v3/content/rpm/modulemd_defaults/'
-                        f'{pulp_defaults.content_ptr_id}/'
-                    )
-                if href:
+                href = await self.upload_module_defaults(
+                    pulp_session,
+                    _index,
+                    module,
+                    dry_run=dry_run,
+                    repo_href=repo_href,
+                )
+                if href and href not in defaults_hrefs:
                     defaults_hrefs.append(href)
         return db_modules, module_hrefs, defaults_hrefs
 
