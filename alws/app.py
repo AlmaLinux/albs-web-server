@@ -20,6 +20,9 @@ from alws.utils.sentry import sentry_init
 
 logging.basicConfig(level=settings.logging_level)
 warn_about_default_credentials(logging.getLogger(__name__))
+# python-multipart can be very verbose about malformed form bodies
+for logger_name in ('multipart', 'python_multipart'):
+    logging.getLogger(logger_name).setLevel(logging.ERROR)
 
 ROUTERS = [
     importlib.import_module(f'alws.routers.{module}')
