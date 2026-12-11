@@ -406,8 +406,8 @@ class TestTestRepositoryCreate(BaseAsyncTestCase):
 
 class TestLoginCookie(BaseAsyncTestCase):
     """
-    The 'albs' cookie only hands the token to old frontends after an OAuth
-    login: requests a browser sends with it on its own authenticate nobody.
+    The 'albs' cookie used to hand the token to the frontend after an OAuth
+    login: requests a browser still sends with it authenticate nobody.
     """
 
     user_id = CUSTOM_USER_ID
@@ -458,8 +458,9 @@ class TestSessionCookie(BaseAsyncTestCase):
         assert 'httponly' in session
         assert 'samesite=strict' in session
         assert 'path=/api/v1' in session
-        # the handoff cookie old frontends read stays short-lived
-        assert 'max-age=300' in cookies['albs']
+        # no cookie scripts can read hands the token over
+        assert set(cookies) == {SESSION_COOKIE_NAME}
+        assert response.headers['location'].endswith('/auth/login/finished')
 
     async def test_session_needs_the_csrf_header(self):
         async with self.session_client() as client:

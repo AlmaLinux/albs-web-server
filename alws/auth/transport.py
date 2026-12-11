@@ -123,12 +123,18 @@ class SessionCookieTransport(CookieTransport):
 
 
 class RedirectCookieTransport(CookieTransport):
+    """
+    Ends the OAuth login: sets the HttpOnly session cookie and sends the
+    browser back to the frontend. No cookie scripts can read is set.
+    """
+
     async def get_login_response(self, token: str) -> Response:
         redirect_url = urljoin(settings.frontend_baseurl, 'auth/login/finished')
-        response = await super().get_login_response(token)
+        response = Response(
+            status_code=status.HTTP_302_FOUND,
+            headers={'Location': redirect_url},
+        )
         get_session_transport()._set_login_cookie(response, token)
-        response.status_code = status.HTTP_302_FOUND
-        response.headers['Location'] = redirect_url
         return response
 
 
@@ -155,12 +161,10 @@ def get_session_transport() -> SessionCookieTransport:
 
 
 def get_cookie_transport(
-    # Frontend versions still cached in browsers read the token from this
-    # cookie after the OAuth login and keep it in local storage. Current
-    # ones use the HttpOnly session cookie and just drop this one, which
-    # can go once no old version is around. It's readable from JS
-    # (httponly off) for the old versions, and lives only long enough
-    # for them to read it.
+    # The transport of the OAuth login routes. Its own cookie is no longer
+    # set: the login hands the token over only in the session cookie, see
+    # RedirectCookieTransport. The settings below apply to the logout
+    # response of the transport, which no route uses.
     cookie_max_age: int = 300,
     cookie_name: str = 'albs',
 ):
@@ -168,7 +172,7 @@ def get_cookie_transport(
         cookie_max_age=cookie_max_age,
         cookie_name=cookie_name,
         cookie_secure=_cookie_secure(),
-        cookie_httponly=False,
+        cookie_httponly=True,
     )
 
 
