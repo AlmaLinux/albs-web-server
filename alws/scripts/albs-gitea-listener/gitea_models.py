@@ -6,6 +6,7 @@
 AlmaLinux Build System Gitea queue validation models.
 """
 
+import hmac
 import typing
 from datetime import datetime
 
@@ -18,6 +19,7 @@ __all__ = [
     'PushedEvent',
     'Repository',
     'Commit',
+    'is_trusted_event',
 ]
 
 
@@ -37,6 +39,13 @@ class GiteaListenerConfig(BaseModel):
     albs_address: str
     redis_host: str = 'redis://redis:6379'
     redis_cache_key: str = 'gitea_cache'
+    # Builds are created only for repositories whose clone URL starts
+    # with one of these
+    allowed_clone_url_prefixes: typing.List[str] = [
+        'https://git.almalinux.org/',
+    ]
+    # When set, events must carry this webhook secret
+    webhook_secret: typing.Optional[str] = None
 
 
 class ShortUser(BaseModel):
@@ -104,3 +113,23 @@ class PushedEvent(BaseModel):
     repository: Repository
     pusher: User
     sender: User
+
+
+def is_trusted_event(event: PushedEvent, config: GiteaListenerConfig) -> bool:
+    """
+    Tells if an event may start a build: it must be about a repository
+    of the configured Gitea and, if a webhook secret is configured,
+    carry that secret.
+    """
+    clone_url = event.repository.clone_url
+    if not any(
+        prefix.endswith('/') and clone_url.startswith(prefix)
+        for prefix in config.allowed_clone_url_prefixes
+    ):
+        return False
+    if config.webhook_secret is not None:
+        return hmac.compare_digest(
+            (event.secret or '').encode(),
+            config.webhook_secret.encode(),
+        )
+    return True
