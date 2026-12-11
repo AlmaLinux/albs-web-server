@@ -9,6 +9,10 @@ class EmptyBuildError(Exception):
     pass
 
 
+class BuildSearchError(ValueError):
+    pass
+
+
 class SignError(Exception):
     pass
 

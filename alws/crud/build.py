@@ -6,14 +6,21 @@ import redis.asyncio as aioredis
 import sqlalchemy
 from fastapi_sqla import open_async_session
 from sqlalchemy import delete
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 from sqlalchemy.sql.expression import func
 
 from alws import models
+from alws.config import settings
 from alws.dramatiq import remove_build_pulp_repos, start_build
-from alws.errors import BuildError, DataNotFoundError, PermissionDenied
+from alws.errors import (
+    BuildError,
+    BuildSearchError,
+    DataNotFoundError,
+    PermissionDenied,
+)
 from alws.perms import actions
 from alws.perms.authorization import can_perform, has_team_action
 from alws.perms.enforcement import deny
@@ -173,8 +180,11 @@ def _build_tasks_exists(
     if build_task_arch is not None:
         subquery = subquery.where(models.BuildTask.arch == build_task_arch)
     if pulp_hrefs is not None:
+        # a single array parameter that Postgres hashes, rather than an
+        # IN list that Postgres < 14 compares to every artifact one by one
+        hrefs = sqlalchemy.literal(pulp_hrefs, ARRAY(sqlalchemy.Text))
         subquery = subquery.where(
-            models.BuildTaskArtifact.href.in_(pulp_hrefs),
+            models.BuildTaskArtifact.href.in_(select(func.unnest(hrefs))),
             models.BuildTaskArtifact.type == "rpm",
         )
     return subquery.correlate(models.Build).exists()
@@ -202,10 +212,25 @@ async def _get_pulp_hrefs(
     }
     if not any(rpm_params.values()):
         return None
+    # only the name is indexed in Pulp, the other fields alone would read
+    # the whole rpm_package table
+    if not rpm_name:
+        raise BuildSearchError(
+            "rpm_name is required to search by the other rpm_* fields"
+        )
+    max_packages = settings.builds_search_max_rpm_packages
     # read the Pulp database instead of paging through the Pulp API,
     # 100 packages per request
     async with open_async_session(key="pulp_async") as pulp_db:
-        return await get_rpm_package_hrefs(pulp_db, **rpm_params)
+        hrefs = await get_rpm_package_hrefs(
+            pulp_db, **rpm_params, limit=max_packages + 1
+        )
+    if len(hrefs) > max_packages:
+        raise BuildSearchError(
+            f"More than {max_packages} RPM packages match, narrow the search "
+            "down with rpm_version, rpm_release or rpm_arch"
+        )
+    return hrefs
 
 
 async def get_builds(

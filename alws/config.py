@@ -96,6 +96,16 @@ class Settings(BaseSettings):
     fastapi_sqla__pulp_async__sqlalchemy_pool_pre_ping: bool = True
     fastapi_sqla__pulp_async__sqlalchemy_pool_recycle: int = 3600
 
+    # statement_timeout (seconds, 0 disables) of every DB connection the
+    # web API process opens, to the ALBS and to the Pulp database, so that
+    # slow queries give their pooled connection back. Applied in
+    # alws.app only: the dramatiq workers (releases, errata, ...) and the
+    # scripts don't import it and keep running without a timeout.
+    api_db_statement_timeout: int = 30
+    # The build search by rpm_* fields gives a 400 when more Pulp packages
+    # than this match, instead of matching all of them against the builds.
+    builds_search_max_rpm_packages: int = 10000
+
     github_client: str
     github_client_secret: str
 

@@ -334,6 +334,58 @@ class TestBuildsEndpoints(BaseAsyncTestCase):
         )
         assert response.status_code == self.status_codes.HTTP_200_OK
 
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "rpm_arch=x86_64",
+            "rpm_epoch=0",
+            "rpm_version=1.0&rpm_release=1.el9",
+            "rpm_name=&rpm_arch=x86_64",
+        ],
+    )
+    async def test_get_builds_rpm_params_require_rpm_name(
+        self,
+        query: str,
+        monkeypatch,
+    ):
+        async def get_rpm_package_hrefs(pulp_db, **params):
+            raise AssertionError("Pulp must not be queried without rpm_name")
+
+        monkeypatch.setattr(
+            "alws.crud.build.get_rpm_package_hrefs", get_rpm_package_hrefs
+        )
+        response = await self.make_request(
+            "get",
+            f"/api/v1/builds/?pageNumber=1&{query}",
+        )
+        assert response.status_code == self.status_codes.HTTP_400_BAD_REQUEST
+        assert "rpm_name is required" in response.text
+
+    async def test_get_builds_rpm_params_too_many_packages(
+        self,
+        monkeypatch,
+    ):
+        monkeypatch.setattr(
+            "alws.crud.build.settings.builds_search_max_rpm_packages", 2
+        )
+        asked = []
+
+        async def get_rpm_package_hrefs(pulp_db, limit=None, **params):
+            asked.append(limit)
+            return [f"/pulp/api/v3/content/rpm/packages/{i}/" for i in range(3)]
+
+        monkeypatch.setattr(
+            "alws.crud.build.get_rpm_package_hrefs", get_rpm_package_hrefs
+        )
+        response = await self.make_request(
+            "get",
+            "/api/v1/builds/?pageNumber=1&rpm_name=kernel",
+        )
+        assert response.status_code == self.status_codes.HTTP_400_BAD_REQUEST
+        assert "More than 2 RPM packages match" in response.text
+        # one more than the maximum, to know whether there are more
+        assert asked == [3]
+
     async def test_get_builds_page_size(
         self,
         async_session: AsyncSession,
