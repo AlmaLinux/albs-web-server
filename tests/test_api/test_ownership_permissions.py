@@ -17,7 +17,7 @@ from alws.auth.transport import (
 from alws.auth.backend import CookieBackend
 from alws.constants import ReleaseStatus
 from alws.crud.teams import create_team, get_team_role_name
-from alws.perms.roles import Observer
+from alws.perms.roles import Manager, Observer, ProductMaintainer
 from alws.routers.products import _check_product_create
 from alws.schemas.product_schema import ProductCreate
 from alws.schemas.team_schema import TeamCreate
@@ -499,3 +499,79 @@ class TestAssociateNeedsVerification(BaseAsyncTestCase):
         assert (
             response.status_code == self.status_codes.HTTP_403_FORBIDDEN
         ), response.text
+
+
+class TestAddBuildToProductPermission(BaseAsyncTestCase):
+    """
+    Adding a build to a product releases it to the product repositories:
+    the caller needs the right to release the build, not only to update
+    the product.
+    """
+
+    user_id = CUSTOM_USER_ID
+
+    @staticmethod
+    async def team_name(session: AsyncSession, model, obj_id: int) -> str:
+        return (
+            await session.execute(
+                select(models.Team.name)
+                .join(model, model.team_id == models.Team.id)
+                .where(model.id == obj_id)
+            )
+        ).scalar_one()
+
+    async def test_build_needs_release_right(
+        self,
+        async_session: AsyncSession,
+        regular_build: models.Build,
+        user_product: models.Product,
+    ):
+        product_team = await self.team_name(
+            async_session, models.Product, user_product.id
+        )
+        build_team = await self.team_name(
+            async_session, models.Build, regular_build.id
+        )
+        assert product_team != build_team
+        manager = get_team_role_name(product_team, Manager.name)
+        maintainer = get_team_role_name(build_team, ProductMaintainer.name)
+        add = f'/api/v1/products/add/{regular_build.id}/{user_product.name}/'
+        remove = (
+            f'/api/v1/products/remove/{regular_build.id}/{user_product.name}/'
+        )
+        await set_user_role(async_session, manager, grant=True)
+        try:
+            response = await self.make_request('post', add)
+            assert (
+                response.status_code == self.status_codes.HTTP_403_FORBIDDEN
+            ), response.text
+
+            # Removing a build only changes the product: the build isn't
+            # part of it, which is reported, but the request isn't denied
+            response = await self.make_request('post', remove)
+            assert (
+                response.status_code == self.status_codes.HTTP_400_BAD_REQUEST
+            ), response.text
+            assert 'not part of the product' in response.text
+
+            await set_user_role(async_session, maintainer, grant=True)
+            response = await self.make_request('post', add)
+            assert response.is_success, response.text
+        finally:
+            await set_user_role(async_session, maintainer, grant=False)
+            await set_user_role(async_session, manager, grant=False)
+
+    async def test_product_needs_update_right(
+        self,
+        regular_build: models.Build,
+        user_product: models.Product,
+    ):
+        for action in ('add', 'remove'):
+            response = await self.make_request(
+                'post',
+                f'/api/v1/products/{action}/{regular_build.id}'
+                f'/{user_product.name}/',
+            )
+            assert (
+                response.status_code == self.status_codes.HTTP_403_FORBIDDEN
+            ), f'{action}:\n{response.text}'
