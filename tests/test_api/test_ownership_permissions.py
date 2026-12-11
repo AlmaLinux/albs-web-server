@@ -18,11 +18,17 @@ from alws.auth.backend import CookieBackend
 from alws.constants import ReleaseStatus
 from alws.crud.products import create_product as crud_create_product
 from alws.crud.teams import create_team, get_team_role_name
+from alws.crud.test_repository import (
+    create_repository as crud_create_test_repository,
+)
 from alws.errors import ProductError
 from alws.perms.roles import Observer
 from alws.routers.products import _check_product_create
 from alws.schemas.product_schema import ProductCreate
 from alws.schemas.team_schema import TeamCreate
+from alws.schemas.test_repository_schema import (
+    TestRepositoryCreate as RepositoryCreatePayload,
+)
 from tests.constants import ADMIN_USER_ID, CUSTOM_USER_ID
 from tests.mock_classes import BaseAsyncTestCase
 from tests.test_api.test_permissions import set_user_role
@@ -406,6 +412,70 @@ class TestTestRepositoryCreate(BaseAsyncTestCase):
             await set_user_role(async_session, role_name, grant=False)
         assert response.is_success, response.text
         assert await contributor_actions() == before
+
+    async def test_owner_deletes_but_other_contributors_do_not(
+        self,
+        async_session: AsyncSession,
+    ):
+        team_name = 'perm-test-repo-delete-team'
+        team_id = await get_or_create_team(async_session, team_name)
+        role_name = get_team_role_name(team_name, 'contributor')
+        foreign_repo = await crud_create_test_repository(
+            async_session,
+            RepositoryCreatePayload(
+                name='perm-test-repo-foreign',
+                url='https://example.com/perm-test-repo-foreign/',
+                tests_dir='tests/',
+                tests_prefix='perm_',
+                team_id=team_id,
+            ),
+            ADMIN_USER_ID,
+        )
+        await async_session.commit()
+        foreign_repo_id = foreign_repo.id
+        await set_user_role(async_session, role_name, grant=True)
+        try:
+            response = await self.make_request(
+                'post',
+                '/api/v1/test_repositories/create/',
+                json={
+                    'name': 'perm-test-repo-own',
+                    'url': 'https://example.com/perm-test-repo-own/',
+                    'tests_dir': 'tests/',
+                    'tests_prefix': 'perm_',
+                    'team_id': team_id,
+                },
+            )
+            assert response.is_success, response.text
+            own_repo_id = response.json()['id']
+            response = await self.make_request(
+                'delete', f'/api/v1/test_repositories/{own_repo_id}/remove/'
+            )
+            assert response.is_success, response.text
+            response = await self.make_request(
+                'delete',
+                f'/api/v1/test_repositories/{foreign_repo_id}/remove/',
+            )
+            assert (
+                response.status_code == self.status_codes.HTTP_403_FORBIDDEN
+            ), response.text
+        finally:
+            await set_user_role(async_session, role_name, grant=False)
+            await async_session.execute(
+                delete(models.TestRepository).where(
+                    models.TestRepository.id == foreign_repo_id
+                )
+            )
+            await async_session.commit()
+        async_session.expire_all()
+        remaining = (
+            await async_session.execute(
+                select(models.TestRepository.id).where(
+                    models.TestRepository.id == own_repo_id
+                )
+            )
+        ).scalar()
+        assert remaining is None
 
     async def test_unknown_team(self):
         response = await self.make_request(

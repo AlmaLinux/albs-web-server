@@ -168,8 +168,10 @@ async def check_repository_create_permission(
     """
     A test repository joins a team and its contributors get to update it,
     so only someone who works in the team can create one for it, see
-    can_create_test_repository(). The team roles needn't allow test
-    actions yet: the first repository of a team adds them.
+    can_create_test_repository(). The team roles aren't changed by the
+    creation: the creator becomes the owner and can delete the
+    repository, the contributors can update it with the update_test
+    action their role has.
     """
     team = (
         (
@@ -371,8 +373,15 @@ async def delete_repository(
             f"Test repository={repository_id} doesn`t exist"
         )
 
+    # The owner may delete the repository even without a team role that
+    # grants delete_test: the contributor role, under which test
+    # repositories are usually created, doesn't, as it would let every
+    # contributor of the team delete any of them.
     db_user = await user_crud.get_user(session, user_id=user.id)
-    if not can_perform(db_repo, db_user, actions.DeleteTest.name):
+    is_owner = db_repo.owner_id is not None and db_repo.owner_id == user.id
+    if not is_owner and not can_perform(
+        db_repo, db_user, actions.DeleteTest.name
+    ):
         raise PermissionDenied(
             "User does not have permissions to delete this test repository"
         )
