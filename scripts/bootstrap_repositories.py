@@ -406,7 +406,7 @@ async def main_async():
         logging.basicConfig(level=logging.INFO)
     config_path = os.path.expanduser(os.path.expandvars(args.config))
     with open(config_path, "rt") as f:
-        loader = yaml.Loader(f)
+        loader = yaml.SafeLoader(f)
         platforms_data = loader.get_data()
 
     # Rebind PULP_SEMAPHORE to the current event loop.
