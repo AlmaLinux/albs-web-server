@@ -1,4 +1,6 @@
+import importlib.util
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -32,6 +34,17 @@ from alws.schemas.test_repository_schema import (
 from tests.constants import ADMIN_USER_ID, CUSTOM_USER_ID
 from tests.mock_classes import BaseAsyncTestCase
 from tests.test_api.test_permissions import set_user_role
+
+MIGRATION_PATH = (
+    Path(__file__).parents[2]
+    / 'alws/alembic/versions'
+    / 'f3d8b2a6c9e4_remove_delete_test_from_contributors.py'
+)
+_spec = importlib.util.spec_from_file_location(
+    'remove_delete_test_from_contributors', MIGRATION_PATH
+)
+migration = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(migration)
 
 UNVERIFIED_USER_ID = 9001
 OUTSIDER_USER_ID = 9002
@@ -476,6 +489,125 @@ class TestTestRepositoryCreate(BaseAsyncTestCase):
             )
         ).scalar()
         assert remaining is None
+
+    async def test_migration_takes_delete_test_from_contributors(
+        self,
+        async_session: AsyncSession,
+    ):
+        """
+        Contributor roles widened by earlier repository creations lose
+        delete_test; other roles keep it, and owners still delete.
+        """
+        team_name = 'perm-test-repo-widened-team'
+        team_id = await get_or_create_team(async_session, team_name)
+        role_name = get_team_role_name(team_name, 'contributor')
+        manager_role_name = get_team_role_name(team_name, 'manager')
+        loose_role_name = 'perm-not-a-team_contributor'
+        delete_test = (
+            (
+                await async_session.execute(
+                    select(models.UserAction).where(
+                        models.UserAction.name == 'delete_test'
+                    )
+                )
+            )
+            .scalars()
+            .one()
+        )
+
+        async def get_role(name):
+            return (
+                (
+                    await async_session.execute(
+                        select(models.UserRole)
+                        .where(models.UserRole.name == name)
+                        .options(selectinload(models.UserRole.actions))
+                    )
+                )
+                .scalars()
+                .one()
+            )
+
+        async def role_actions(name):
+            async_session.expire_all()
+            return {action.name for action in (await get_role(name)).actions}
+
+        # the contributor role as creating a repository on master left it
+        role = await get_role(role_name)
+        role.actions.append(delete_test)
+        async_session.add(
+            models.UserRole(name=loose_role_name, actions=[delete_test])
+        )
+        await async_session.commit()
+
+        connection = await async_session.connection()
+        await connection.run_sync(
+            migration.remove_delete_test_from_contributors
+        )
+        await async_session.commit()
+
+        try:
+            contributor = await role_actions(role_name)
+            assert 'delete_test' not in contributor
+            assert 'update_test' in contributor
+            assert 'delete_test' in await role_actions(manager_role_name)
+            assert 'delete_test' in await role_actions(loose_role_name)
+
+            foreign_repo = await crud_create_test_repository(
+                async_session,
+                RepositoryCreatePayload(
+                    name='perm-test-repo-widened-foreign',
+                    url='https://example.com/perm-test-repo-widened-foreign/',
+                    tests_dir='tests/',
+                    tests_prefix='perm_',
+                    team_id=team_id,
+                ),
+                ADMIN_USER_ID,
+            )
+            await async_session.commit()
+            foreign_repo_id = foreign_repo.id
+            await set_user_role(async_session, role_name, grant=True)
+            try:
+                response = await self.make_request(
+                    'delete',
+                    f'/api/v1/test_repositories/{foreign_repo_id}/remove/',
+                )
+                assert (
+                    response.status_code
+                    == self.status_codes.HTTP_403_FORBIDDEN
+                ), response.text
+                response = await self.make_request(
+                    'post',
+                    '/api/v1/test_repositories/create/',
+                    json={
+                        'name': 'perm-test-repo-widened-own',
+                        'url': 'https://example.com/perm-test-repo-widened-own/',
+                        'tests_dir': 'tests/',
+                        'tests_prefix': 'perm_',
+                        'team_id': team_id,
+                    },
+                )
+                assert response.is_success, response.text
+                response = await self.make_request(
+                    'delete',
+                    f'/api/v1/test_repositories/{response.json()["id"]}/remove/',
+                )
+                assert response.is_success, response.text
+            finally:
+                await set_user_role(async_session, role_name, grant=False)
+                await async_session.execute(
+                    delete(models.TestRepository).where(
+                        models.TestRepository.id == foreign_repo_id
+                    )
+                )
+                await async_session.commit()
+        finally:
+            await async_session.execute(
+                delete(models.UserRole).where(
+                    models.UserRole.name == loose_role_name
+                )
+            )
+            await async_session.commit()
 
     async def test_unknown_team(self):
         response = await self.make_request(
