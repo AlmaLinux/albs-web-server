@@ -4,9 +4,11 @@ import copy
 import logging
 import os
 import pprint
+import re
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 
 from fastapi_sqla import open_async_session
 from immudb_wrapper import ImmudbWrapper
@@ -92,6 +94,23 @@ def parse_args():
     return parser.parse_args()
 
 
+ALLOWED_GIT_URL_SCHEMES = ('https', 'ssh', 'git')
+GIT_COMMIT_RE = re.compile(r'[0-9a-f]{7,64}')
+
+
+def validate_git_source(url: str, commit: str):
+    """
+    Refuses a stored source the script shouldn't hand to git: a URL with
+    another scheme (file://, ext::, a local path...) or a commit that
+    isn't a hash.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ALLOWED_GIT_URL_SCHEMES or not parsed.netloc:
+        raise ValueError(f'Unsupported git URL: {url!r}')
+    if not GIT_COMMIT_RE.fullmatch(commit):
+        raise ValueError(f'Not a commit hash: {commit!r}')
+
+
 def extract_git_metadata(
     task: models.BuildTask,
     immudb_wrapper: ImmudbWrapper,
@@ -104,16 +123,17 @@ def extract_git_metadata(
     }
     if not task.ref.git_commit_hash:
         return metadata
+    validate_git_source(task.ref.url, task.ref.git_commit_hash)
     with tempfile.TemporaryDirectory() as tmpdir:
         subprocess.run(
-            args=('git', 'clone', task.ref.url, '.'),
+            args=('git', 'clone', '--', task.ref.url, '.'),
             cwd=tmpdir,
             check=True,
             capture_output=True,
             encoding='utf-8',
         )
         subprocess.run(
-            args=('git', 'checkout', task.ref.git_commit_hash),
+            args=('git', 'checkout', task.ref.git_commit_hash, '--'),
             cwd=tmpdir,
             check=True,
             capture_output=True,
@@ -226,4 +246,5 @@ async def main(
         await session.commit()
 
 
-asyncio.run(main())
+if __name__ == '__main__':
+    asyncio.run(main())

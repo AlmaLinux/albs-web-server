@@ -3,18 +3,23 @@ import json
 import typing
 import uuid
 
-from fastapi import APIRouter, Depends, WebSocket, status
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, status
 from fastapi_sqla import AsyncSessionDependency
 from redis import asyncio as aioredis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import dramatiq
 from alws.auth import get_current_user
+from alws.auth.service_tokens import get_token_id
 from alws.crud import sign_task
 from alws.dependencies import get_async_db_key, get_redis
 from alws.models import User
 from alws.perms import actions
-from alws.perms.dependencies import is_service_websocket, require_service
+from alws.perms.dependencies import (
+    is_service_websocket,
+    require_service,
+    require_task_claim,
+)
 from alws.perms.enforcement import deny
 from alws.schemas import sign_schema
 
@@ -55,8 +60,11 @@ async def create_sign_task(
 async def get_available_sign_task(
     payload: sign_schema.SignTaskGet,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(require_service),
 ) -> typing.Union[sign_schema.AvailableSignTask, dict]:
-    result = await sign_task.get_available_sign_task(db, payload.key_ids)
+    result = await sign_task.get_available_sign_task(
+        db, payload.key_ids, claimed_by=get_token_id(user)
+    )
     if any([
         not result.get(item) for item in ['build_id', 'id', 'keyid', 'packages']
     ]):
@@ -73,8 +81,10 @@ async def complete_sign_task(
     sign_task_id: int,
     payload: sign_schema.SignTaskComplete,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(require_service),
 ):
     task = await sign_task.get_sign_task(db, sign_task_id)
+    require_task_claim(task.claimed_by, user)
     task.ts = datetime.datetime.utcnow() + datetime.timedelta(hours=2)
     await db.flush()
     dramatiq.sign_task.complete_sign_task.send(
@@ -160,8 +170,11 @@ async def iter_sync_sign_tasks(
 )
 async def get_avaiable_gen_key_task(
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(require_service),
 ):
-    gen_key_task = await sign_task.get_available_gen_key_task(db)
+    gen_key_task = await sign_task.get_available_gen_key_task(
+        db, claimed_by=get_token_id(user)
+    )
     if gen_key_task:
         return {
             'id': gen_key_task.id,
@@ -182,7 +195,17 @@ async def complete_gen_key_task(
     gen_key_task_id: int,
     payload: sign_schema.GenKeyTaskComplete,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(require_service),
 ):
+    gen_key_task = await sign_task.get_gen_key_task(db, gen_key_task_id)
+    if not gen_key_task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f'Gen key task with id "{gen_key_task_id}" is absent',
+        )
+    # The key ends up as the product's sign key, so only the node the
+    # task was handed out to may provide it
+    require_task_claim(gen_key_task.claimed_by, user)
     sign_key = await sign_task.complete_gen_key_task(
         gen_key_task_id=gen_key_task_id,
         payload=payload,

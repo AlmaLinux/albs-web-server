@@ -1,3 +1,4 @@
+import logging
 import urllib.parse
 from typing import Annotated, List, Optional
 
@@ -137,6 +138,23 @@ class Settings(BaseSettings):
     # users relying on the former access can be found before it's cut off.
     permissions_enforce: bool = True
 
+    # When True, the node endpoints accept only service tokens with an ID
+    # (issued by scripts/generate_token.py), and a task taken
+    # with a token without one can't be completed. See
+    # alws.auth.service_tokens. Turn it on once every node, sign node and
+    # the test system has a token with an ID.
+    service_token_required: bool = False
+
+    # Minutes after which a sign task, or a community key generation task,
+    # taken by a sign node and not completed is handed out again. Sign
+    # nodes don't ping their tasks the way build nodes do, so the time
+    # must cover the signing of the largest build, every package of which
+    # a sign task downloads, signs and uploads in one go. Completing a sign
+    # task pushes its time 2 hours ahead, for the processing of the
+    # result. See alws.crud.sign_task.requeue_stale_sign_tasks().
+    sign_task_timeout_minutes: int = 12 * 60
+    gen_key_task_timeout_minutes: int = 2 * 60
+
     logging_level: Optional[str] = 'INFO'
 
     frontend_baseurl: Annotated[str, Field(validate_default=True)] = (
@@ -185,3 +203,53 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+# Settings whose defaults are credentials of the development setup
+_DEFAULT_CREDENTIAL_SETTINGS = (
+    'pulp_user',
+    'pulp_password',
+    'pulp_database_url',
+    'pulp_async_database_url',
+    'database_url',
+    'sync_database_url',
+    'fastapi_sqla__async__sqlalchemy_url',
+    'sqlalchemy_url',
+    'fastapi_sqla__pulp__sqlalchemy_url',
+    'fastapi_sqla__pulp_async__sqlalchemy_url',
+    'almalinux_client',
+    'almalinux_client_secret',
+    'rabbitmq_default_user',
+    'rabbitmq_default_pass',
+)
+
+
+def get_default_credential_settings(
+    current: Optional[Settings] = None,
+) -> List[str]:
+    """Names of the settings still holding a development credential"""
+    current = current or settings
+    return [
+        name
+        for name in _DEFAULT_CREDENTIAL_SETTINGS
+        if getattr(current, name) == Settings.model_fields[name].default
+    ]
+
+
+_credentials_warned = False
+
+
+def warn_about_default_credentials(logger: logging.Logger):
+    """Logs, once per process, the settings left at a default credential"""
+    global _credentials_warned
+    if _credentials_warned:
+        return
+    _credentials_warned = True
+    names = get_default_credential_settings()
+    if names:
+        logger.warning(
+            'These settings are not configured and use the default '
+            'credentials of the development setup, which must not be '
+            'used in production: %s',
+            ', '.join(names),
+        )

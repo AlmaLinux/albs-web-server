@@ -26,7 +26,10 @@ from alws.errors import (
 )
 from alws.perms import actions
 from alws.perms.authorization import can_perform
-from alws.perms.dependencies import has_system_action
+from alws.perms.dependencies import (
+    has_required_service_token,
+    has_system_action,
+)
 from alws.pulp_models import RpmPackage
 from alws.schemas import sign_schema
 from alws.utils.copr import create_product_sign_key_repo
@@ -217,8 +220,13 @@ async def can_use_key_for_sync_sign(
     """
     Tells if the user can have arbitrary content signed with the key:
     either it's a service account, or the user may use the key itself.
+    A service account may use any key only with a token the node endpoints
+    accept: once settings.service_token_required is on, a token with an
+    ID, see alws.perms.dependencies.require_service().
     """
-    if await has_system_action(db, user, actions.ActAsService):
+    if await has_system_action(
+        db, user, actions.ActAsService
+    ) and has_required_service_token(user):
         return True
     sign_key = (
         (
@@ -245,9 +253,77 @@ async def can_use_key_for_sync_sign(
     return can_perform(sign_key, db_user, actions.UseSignKey.name)
 
 
+async def requeue_stale_sign_tasks(db: AsyncSession) -> None:
+    """
+    Hands out again the sign tasks taken more than sign_task_timeout_minutes
+    ago and not completed, like build tasks whose node stopped pinging
+    them: the sign node may be gone, or its token revoked, and nothing
+    else returns them to the queue. The task is no longer bound to the
+    token that took it.
+
+    The time is counted from ts, which taking a task sets to the time it
+    was taken and reporting its result pushes 2 hours ahead, so a task
+    whose result was reported and never processed is handed out again
+    too. Only tasks with taken_at are considered: those taken before it
+    was recorded are left as they are, even with a ts from a reported
+    result, so that deploying this doesn't sign them again.
+    """
+    expired = datetime.datetime.utcnow() - datetime.timedelta(
+        minutes=settings.sign_task_timeout_minutes
+    )
+    # SKIP LOCKED: a sign node polling at the same time requeues the
+    # rest, instead of both waiting on each other's rows
+    stale = (
+        select(models.SignTask.id)
+        .where(
+            models.SignTask.status == SignStatus.IN_PROGRESS,
+            models.SignTask.taken_at.is_not(None),
+            models.SignTask.ts < expired,
+        )
+        .with_for_update(skip_locked=True)
+    )
+    await db.execute(
+        update(models.SignTask)
+        .where(models.SignTask.id.in_(stale.scalar_subquery()))
+        .values(status=SignStatus.IDLE, claimed_by=None, taken_at=None)
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def requeue_stale_gen_key_tasks(db: AsyncSession) -> None:
+    """
+    The same as requeue_stale_sign_tasks() for community key generation
+    tasks, with gen_key_task_timeout_minutes. Their ts is set only when
+    a task is taken, and only since it was recorded, so tasks taken
+    before have none and are left as they are.
+    """
+    expired = datetime.datetime.utcnow() - datetime.timedelta(
+        minutes=settings.gen_key_task_timeout_minutes
+    )
+    # SKIP LOCKED: a sign node polling at the same time requeues the
+    # rest, instead of both waiting on each other's rows
+    stale = (
+        select(models.GenKeyTask.id)
+        .where(
+            models.GenKeyTask.status == GenKeyStatus.IN_PROGRESS,
+            models.GenKeyTask.ts.is_not(None),
+            models.GenKeyTask.ts < expired,
+        )
+        .with_for_update(skip_locked=True)
+    )
+    await db.execute(
+        update(models.GenKeyTask)
+        .where(models.GenKeyTask.id.in_(stale.scalar_subquery()))
+        .values(status=GenKeyStatus.IDLE, claimed_by=None)
+        .execution_options(synchronize_session=False)
+    )
+
+
 async def get_available_gen_key_task(
     db: AsyncSession,
+    claimed_by: typing.Optional[str] = None,
 ) -> typing.Optional[models.GenKeyTask]:
+    await requeue_stale_gen_key_tasks(db)
     gen_key_tasks = await db.execute(
         select(models.GenKeyTask)
         .where(models.GenKeyTask.status == GenKeyStatus.IDLE)
@@ -256,23 +332,35 @@ async def get_available_gen_key_task(
                 models.Product.owner
             ),
         )
+        # Same queue pop as for sign tasks: the row lock makes the claim
+        # exclusive when two sign nodes poll at the same time, and SKIP
+        # LOCKED hands the second one the next task.
+        .order_by(models.GenKeyTask.id.asc())
+        .with_for_update(skip_locked=True, of=models.GenKeyTask)
+        .limit(1)
     )
     gen_key_task = gen_key_tasks.scalars().first()
-    if gen_key_task:
-        await db.execute(
-            update(models.GenKeyTask)
-            .where(models.GenKeyTask.id == gen_key_task.id)
-            .values(status=GenKeyStatus.IN_PROGRESS)
+    if not gen_key_task:
+        return None
+    await db.execute(
+        update(models.GenKeyTask)
+        .where(models.GenKeyTask.id == gen_key_task.id)
+        .values(
+            status=GenKeyStatus.IN_PROGRESS,
+            claimed_by=claimed_by,
+            ts=datetime.datetime.utcnow(),
         )
-    if gen_key_task:
-        await db.refresh(gen_key_task)
+    )
+    await db.refresh(gen_key_task)
     return gen_key_task
 
 
 async def get_available_sign_task(
     db: AsyncSession,
     key_ids: typing.List[str],
+    claimed_by: typing.Optional[str] = None,
 ) -> typing.Dict[str, typing.Any]:
+    await requeue_stale_sign_tasks(db)
     sign_tasks = await db.execute(
         select(models.SignTask)
         .join(models.SignTask.sign_key)
@@ -298,10 +386,16 @@ async def get_available_sign_task(
     if not sign_task:
         return {}
 
+    now = datetime.datetime.utcnow()
     await db.execute(
         update(models.SignTask)
         .where(models.SignTask.id == sign_task.id)
-        .values(status=SignStatus.IN_PROGRESS)
+        .values(
+            status=SignStatus.IN_PROGRESS,
+            claimed_by=claimed_by,
+            ts=now,
+            taken_at=now,
+        )
     )
 
     build_src_rpms = await db.execute(
