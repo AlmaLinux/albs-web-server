@@ -9,7 +9,7 @@ from collections import defaultdict
 from aiohttp.client_exceptions import ClientResponseError
 from fastapi import UploadFile, status
 from fastapi_sqla import open_session
-from sqlalchemy import select, update
+from sqlalchemy import case, exists, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -314,6 +314,42 @@ class MetadataUploader:
                     self.replaced_defaults_hrefs.append(replaced)
         return href
 
+    @staticmethod
+    def get_pulp_module(
+        pulp_session,
+        module,
+        repo_href: typing.Optional[str],
+    ) -> typing.Optional[RpmModulemd]:
+        """
+        Returns the module in Pulp with the name, stream, version, context
+        and arch of the given one. Pulp tells modules apart by their digest
+        as well, so several of them may match: the one in the latest
+        version of the target repository is preferred, otherwise the
+        choice is made by ID so that it is always the same.
+        """
+        query = select(RpmModulemd).where(
+            RpmModulemd.name == module.name,
+            RpmModulemd.arch == module.arch,
+            RpmModulemd.stream == module.stream,
+            RpmModulemd.version == str(module.version),
+            RpmModulemd.context == module.context,
+        )
+        order = [RpmModulemd.content_ptr_id]
+        if repo_href:
+            in_target_repo = exists().where(
+                CoreRepositoryContent.content_id
+                == RpmModulemd.content_ptr_id,
+                CoreRepositoryContent.repository_id
+                == get_uuid_from_pulp_href(repo_href),
+                CoreRepositoryContent.version_removed_id.is_(None),
+            )
+            order.insert(0, case((in_target_repo, 0), else_=1))
+        return (
+            pulp_session.execute(query.order_by(*order).limit(1))
+            .scalars()
+            .first()
+        )
+
     async def upload_rpm_modules(
         self,
         module_content: str,
@@ -326,18 +362,8 @@ class MetadataUploader:
         _index = IndexWrapper.from_template(module_content)
         with open_session('pulp') as pulp_session:
             for module in _index.iter_modules():
-                pulp_module = (
-                    pulp_session.execute(
-                        select(RpmModulemd).where(
-                            RpmModulemd.name == module.name,
-                            RpmModulemd.arch == module.arch,
-                            RpmModulemd.stream == module.stream,
-                            RpmModulemd.version == str(module.version),
-                            RpmModulemd.context == module.context,
-                        )
-                    )
-                    .scalars()
-                    .first()
+                pulp_module = self.get_pulp_module(
+                    pulp_session, module, repo_href
                 )
                 module_snippet = module.render()
                 pulp_href = None

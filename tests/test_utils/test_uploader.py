@@ -796,3 +796,69 @@ async def test_new_module_is_added_to_product_repository(
         )
     ).scalars().all()
     assert db_modules == []
+
+
+def add_module(description, module_id=None):
+    """
+    Stores another module in Pulp with the same name, stream, version,
+    context and arch as the one of the pulp_module fixture.
+    """
+    module_id = module_id or uuid.uuid4()
+    snippet, description = render(description)
+    with open_session("pulp") as pulp_db:
+        pulp_db.execute(
+            text("INSERT INTO core_content VALUES (:id, now())"),
+            {"id": module_id},
+        )
+        pulp_db.execute(
+            text(
+                "INSERT INTO rpm_modulemd VALUES (:id, 'testmodule', '1', "
+                "'8100020230101000000', 'abcdef12', 'x86_64', '{}', '{}', "
+                "false, :snippet, :description, '{}')"
+            ),
+            {"id": module_id, "snippet": snippet, "description": description},
+        )
+    return module_id
+
+
+async def test_module_of_target_repository_is_preferred(pulp_module):
+    """
+    Of several modules in Pulp with the same name, stream, version,
+    context and arch, the one in the target repository is taken.
+    """
+    module_id, repo_ids, snippet = pulp_module
+    add_to_repo(module_id, repo_ids["other-product-repo"])
+    target_module_id = add_module("Changed description")
+    add_to_repo(target_module_id, repo_ids["target-repo"])
+    uploader = make_uploader()
+
+    _, module_hrefs, _ = await uploader.upload_rpm_modules(
+        module_content(description="Changed description"),
+        repo_href=repo_href(repo_ids["target-repo"]),
+    )
+
+    assert module_hrefs == [
+        f"/pulp/api/v3/content/rpm/modulemds/{target_module_id}/"
+    ]
+    assert stored_snippet(module_id) == snippet
+    assert not uploader.pulp.mock_calls
+
+
+async def test_module_outside_target_repository_is_chosen_by_id(pulp_module):
+    module_id, repo_ids, _ = pulp_module
+    # stored in another order than the one of their IDs
+    other_ids = [uuid.UUID(int=number) for number in (3, 1, 2)]
+    for other_id in other_ids:
+        add_module("Original description", module_id=other_id)
+    for other_id in (module_id, *other_ids):
+        add_to_repo(other_id, repo_ids["other-product-repo"])
+    uploader = make_uploader()
+
+    _, module_hrefs, _ = await uploader.upload_rpm_modules(
+        module_content(),
+        repo_href=repo_href(repo_ids["target-repo"]),
+    )
+
+    assert module_hrefs == [
+        f"/pulp/api/v3/content/rpm/modulemds/{uuid.UUID(int=1)}/"
+    ]
