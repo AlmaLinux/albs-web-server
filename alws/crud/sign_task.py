@@ -672,6 +672,33 @@ def _check_signed_packages(
     return checked, None
 
 
+def _check_packages_changed(
+    reported: typing.List[sign_schema.SignedRpmInfo],
+    unsigned_checksums: typing.Dict[int, typing.Optional[str]],
+) -> typing.Optional[str]:
+    """
+    Returns an error message if a package reported as signed has the
+    checksum of a package of the task as it was handed out, given by
+    artifact id, which is the package before signing.
+
+    Signing always changes a package: the sign node replaces its
+    signature with a new one, which carries its creation time, even
+    when the package is already signed with the same key.
+    """
+    handed_out = {
+        checksum for checksum in unsigned_checksums.values() if checksum
+    }
+    unchanged = sorted(
+        package.name for package in reported if package.sha256 in handed_out
+    )
+    if unchanged:
+        return (
+            "Packages reported as signed are the packages handed out "
+            "for signing: " + ", ".join(unchanged)
+        )
+    return None
+
+
 async def complete_sign_task(
     sign_task_id: int,
     payload: sign_schema.SignTaskComplete,
@@ -873,6 +900,11 @@ async def complete_sign_task(
         signed_packages, error_message = _check_signed_packages(
             payload.packages or [], expected_packages
         )
+        if not error_message:
+            error_message = _check_packages_changed(
+                signed_packages,
+                _get_artifacts_sha256([rpm.artifact for rpm in all_rpms]),
+            )
         if error_message:
             logging.error("Sign task %s: %s", sign_task_id, error_message)
             return await __failed_post_processing(

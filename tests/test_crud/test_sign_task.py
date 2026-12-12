@@ -516,8 +516,13 @@ class TestCompleteSignTask:
     """Completion reports are checked against the task they complete."""
 
     @pytest.fixture(autouse=True)
-    async def task_in_progress(self, async_session, multi_platform_sign_task):
-        """The task has been handed out to a sign node."""
+    async def task_in_progress(
+        self, async_session, multi_platform_sign_task, pulp_checksums
+    ):
+        """
+        The task has been handed out to a sign node, with the Pulp
+        checksums of its packages.
+        """
         multi_platform_sign_task["sign_task"].status = SignStatus.IN_PROGRESS
         await async_session.commit()
 
@@ -711,6 +716,63 @@ class TestCompleteSignTask:
         await complete_sign_task(data["sign_task"].id, payload)
 
         await self._assert_task_failed(async_session, data)
+        pulp_client.modify_repository.assert_not_awaited()
+
+    @pytest.mark.parametrize("found_in_pulp", [True, False])
+    async def test_package_handed_out_unchanged_fails_task(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        pulp_checksums,
+        monkeypatch,
+        found_in_pulp,
+    ):
+        """
+        A package reported with the checksum it was handed out with is
+        the package before signing, even though it is the package of its
+        artifact.
+        """
+        data = multi_platform_sign_task
+        packages = _signed_packages(
+            data["artifacts"], data["sign_key"].fingerprint
+        )
+        packages[1]["sha256"] = pulp_checksums[data["artifacts"][1].href]
+        self._found_in_pulp(
+            monkeypatch,
+            packages if found_in_pulp else packages[:1] + packages[2:],
+        )
+
+        async def get_rpm_package(href, include_fields=None):
+            return vars(
+                self._pulp_package(
+                    packages[1]["name"], sha256=packages[1]["sha256"]
+                )
+            )
+
+        pulp_client = SimpleNamespace(
+            modify_repository=AsyncMock(),
+            create_rpm_package=AsyncMock(return_value="uploaded-href"),
+            get_rpm_package=get_rpm_package,
+        )
+        monkeypatch.setattr(
+            "alws.crud.sign_task.PulpClient", lambda *args: pulp_client
+        )
+        payload = SignTaskComplete(
+            build_id=data["build"].id,
+            success=True,
+            packages=packages,
+        )
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        await self._assert_task_failed(async_session, data)
+        sign_task = await async_session.scalar(
+            select(models.SignTask)
+            .where(models.SignTask.id == data["sign_task"].id)
+            .execution_options(populate_existing=True)
+        )
+        assert packages[1]["name"] in sign_task.error_message
+        pulp_client.create_rpm_package.assert_not_awaited()
         pulp_client.modify_repository.assert_not_awaited()
 
     @pytest.mark.parametrize(
