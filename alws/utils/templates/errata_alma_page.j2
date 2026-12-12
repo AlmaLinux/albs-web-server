@@ -84,7 +84,11 @@
                         <ul style="list-style: none; margin: 0;">
                             {% for ref in errata['references'] %}
                             <li>
+                                {% if ref['href'] is http_url %}
                                 <a href="{{ ref['href'] }}">{{ ref['title'] }}</a>
+                                {% else %}
+                                {{ ref['title'] }}
+                                {% endif %}
                             </li>
                             {% endfor %}
                         </ul>

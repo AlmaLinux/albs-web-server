@@ -1,9 +1,11 @@
 import asyncio
 import hashlib
+import html
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from xml.etree import ElementTree
 
 import createrepo_c as cr
 import pytest
@@ -753,6 +755,17 @@ class TestErrataPagesCache:
         generated, _ = self._generate(tmp_path, errata)
         assert generated == 1
 
+    def test_erratum_with_invalid_id_is_skipped(self, tmp_path):
+        errata = [
+            _make_erratum("../../ALSA-2024:0001"),
+            _make_erratum("ALSA-2024:0002"),
+        ]
+        generated, html_path = self._generate(tmp_path, errata)
+        assert generated == 1
+        assert [p.name for p in html_path.iterdir()] == ["ALSA-2024-0002.html"]
+        assert not list(tmp_path.glob("*.html"))
+        assert not list(tmp_path.parent.glob("ALSA-2024-0001.html"))
+
     def test_pages_of_other_platforms_are_not_mixed(self, tmp_path):
         errata = [_make_erratum("ALSA-2024:0001")]
         self._generate(tmp_path, errata)
@@ -801,6 +814,60 @@ def test_oval_request_failure_is_raised_when_collected(monkeypatch):
     futures = start_oval_requests(_make_exporter(), ["AlmaLinux-8"])
     with pytest.raises(RuntimeError, match="web server is down"):
         futures["AlmaLinux-8"].result(timeout=10)
+
+
+def test_rss_description_is_escaped():
+    description = "Fixes <script>alert(1)</script> ]]><b>x</b> & more"
+    modern_cache = {
+        "data": [
+            {
+                "id": "ALSA-2024:0001",
+                "title": "Moderate: foo security update",
+                "description": description,
+                "updated_date": 1704240000,
+            }
+        ]
+    }
+    rss = asyncio.run(
+        _make_exporter().generate_rss("AlmaLinux-8", modern_cache)
+    )
+    assert "<![CDATA[<pre>" in rss
+    item = ElementTree.fromstring(rss).find("channel/item")
+    content = item.find("description").text
+    assert content == (
+        "<pre>Fixes &lt;script&gt;alert(1)&lt;/script&gt; ]]&gt;"
+        "&lt;b&gt;x&lt;/b&gt; &amp; more</pre>"
+    )
+    assert html.unescape(content) == f"<pre>{description}</pre>"
+
+
+def test_rss_skips_errata_with_invalid_id(caplog):
+    modern_cache = {
+        "data": [
+            {
+                "id": erratum_id,
+                "title": "Moderate: foo security update",
+                "description": "",
+                "updated_date": updated_date,
+            }
+            for erratum_id, updated_date in (
+                ("ALSA-2024:0001", 1704240000),
+                ("../../evil<x>", 1704250000),
+                ("ALSA-2024:0002", 1704260000),
+            )
+        ]
+    }
+    with caplog.at_level(logging.WARNING, logger="test-packages-exporter"):
+        rss = asyncio.run(
+            _make_exporter().generate_rss("AlmaLinux-8", modern_cache)
+        )
+    items = ElementTree.fromstring(rss).findall("channel/item")
+    assert sorted(item.find("link").text for item in items) == [
+        "https://errata.almalinux.org/8/ALSA-2024-0001.html",
+        "https://errata.almalinux.org/8/ALSA-2024-0002.html",
+    ]
+    assert "evil" not in rss
+    assert "Skipping the RSS entry of erratum '../../evil<x>'" in caplog.text
 
 
 class TestSignatureCheckOfUnchangedRepositories:

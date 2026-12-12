@@ -74,7 +74,7 @@ CHECKED_IN_HANDLER = {
     ),
     ('POST', '/api/v1/products/add/{build_id}/{product}/'): (
         'modify_product',
-        'crud.products.modify_product: UpdateProduct',
+        'crud.products.modify_product: UpdateProduct, ReleaseBuild on build',
     ),
     ('POST', '/api/v1/products/remove/{build_id}/{product}/'): (
         'modify_product',
