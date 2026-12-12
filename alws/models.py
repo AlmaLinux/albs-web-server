@@ -1515,6 +1515,12 @@ class SignTask(TimeMixin, Base):
     claimed_by: Mapped[Optional[str]] = mapped_column(
         sqlalchemy.Text, nullable=True
     )
+    # When a sign node took the task, see
+    # alws.crud.sign_task.requeue_stale_sign_tasks(). NULL for tasks
+    # waiting in the queue and for those taken before it was recorded.
+    taken_at: Mapped[Optional[datetime.datetime]] = mapped_column(
+        sqlalchemy.DateTime, nullable=True
+    )
 
 
 class ExportTask(Base):

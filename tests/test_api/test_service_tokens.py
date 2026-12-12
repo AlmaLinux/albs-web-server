@@ -406,10 +406,15 @@ class TestStaleSignTasks(BaseAsyncTestCase):
     ):
         now = datetime.datetime.utcnow()
         timeout = datetime.timedelta(minutes=settings.sign_task_timeout_minutes)
+        old = now - timeout - datetime.timedelta(minutes=1)
+        # name: (ts, taken_at)
         times = {
-            'stale': now - timeout - datetime.timedelta(minutes=1),
-            'running': now - timeout + datetime.timedelta(minutes=5),
-            'untimed': None,
+            'stale': (old, old),
+            'running': (now - timeout + datetime.timedelta(minutes=5),) * 2,
+            'untimed': (None, None),
+            # Taken before taken_at was recorded, with the ts set when its
+            # result was reported: handing it out again would sign it twice
+            'taken_before': (old, None),
         }
         tasks = {
             name: models.SignTask(
@@ -418,8 +423,9 @@ class TestStaleSignTasks(BaseAsyncTestCase):
                 status=SignStatus.IN_PROGRESS,
                 claimed_by=f'gone-{name}',
                 ts=ts,
+                taken_at=taken_at,
             )
-            for name, ts in times.items()
+            for name, (ts, taken_at) in times.items()
         }
         async_session.add_all(tasks.values())
         await async_session.commit()
@@ -438,17 +444,19 @@ class TestStaleSignTasks(BaseAsyncTestCase):
             assert stale.claimed_by in (None, claimer)
             if stale.claimed_by is None:
                 assert stale.status == SignStatus.IDLE
-            for name in ('running', 'untimed'):
+                assert stale.taken_at is None
+            for name in ('running', 'untimed', 'taken_before'):
                 assert tasks[name].status == SignStatus.IN_PROGRESS, name
                 assert tasks[name].claimed_by == f'gone-{name}', name
-            claimed_ts = (
+            claimed_ts, claimed_taken_at = (
                 await async_session.execute(
-                    select(models.SignTask.ts).where(
+                    select(models.SignTask.ts, models.SignTask.taken_at).where(
                         models.SignTask.claimed_by == claimer
                     )
                 )
-            ).scalar_one()
+            ).one()
             assert claimed_ts >= now
+            assert claimed_taken_at == claimed_ts
         finally:
             await async_session.execute(
                 delete(models.SignTask).where(
@@ -458,7 +466,12 @@ class TestStaleSignTasks(BaseAsyncTestCase):
             await async_session.execute(
                 update(models.SignTask)
                 .where(models.SignTask.claimed_by == claimer)
-                .values(status=SignStatus.IDLE, claimed_by=None, ts=None)
+                .values(
+                    status=SignStatus.IDLE,
+                    claimed_by=None,
+                    ts=None,
+                    taken_at=None,
+                )
             )
             await async_session.commit()
 
@@ -482,7 +495,30 @@ class TestStaleSignTasks(BaseAsyncTestCase):
                 - datetime.timedelta(minutes=1)
             ),
         )
-        async_session.add(task)
+        # Taken before ts was recorded for key generation tasks
+        taken_before = models.GenKeyTask(
+            product_id=user_product.id,
+            status=GenKeyStatus.IN_PROGRESS,
+        )
+        # Park the tasks other tests left waiting, such as the one created
+        # with the product, so that the poll below can only get this one
+        waiting = (
+            (
+                await async_session.execute(
+                    select(models.GenKeyTask.id).where(
+                        models.GenKeyTask.status == GenKeyStatus.IDLE
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        await async_session.execute(
+            update(models.GenKeyTask)
+            .where(models.GenKeyTask.id.in_(waiting))
+            .values(status=GenKeyStatus.FAILED)
+        )
+        async_session.add_all([task, taken_before])
         await async_session.commit()
         endpoint = '/api/v1/sign-tasks/community/get_gen_sign_key_task/'
         try:
@@ -492,6 +528,9 @@ class TestStaleSignTasks(BaseAsyncTestCase):
             await async_session.refresh(task)
             assert task.status == GenKeyStatus.IN_PROGRESS
             assert task.claimed_by == token_b_id
+            await async_session.refresh(taken_before)
+            assert taken_before.status == GenKeyStatus.IN_PROGRESS
+            assert taken_before.ts is None
             # Taken again just now: not handed out a third time
             response = await call('post', endpoint, token_a)
             assert response.status_code == 200, response.text
@@ -507,7 +546,12 @@ class TestStaleSignTasks(BaseAsyncTestCase):
         finally:
             await async_session.execute(
                 delete(models.GenKeyTask).where(
-                    models.GenKeyTask.id == task.id
+                    models.GenKeyTask.id.in_([task.id, taken_before.id])
                 )
+            )
+            await async_session.execute(
+                update(models.GenKeyTask)
+                .where(models.GenKeyTask.id.in_(waiting))
+                .values(status=GenKeyStatus.IDLE)
             )
             await async_session.commit()
