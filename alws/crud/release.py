@@ -1,6 +1,9 @@
 import copy
+import datetime
 import typing
 
+from sqlalchemy import update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
@@ -8,20 +11,44 @@ from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.sql.expression import func, tuple_
 
 from alws import models
-from alws.constants import ReleaseStatus
+from alws.constants import DRAMATIQ_TASK_TIMEOUT, ReleaseStatus
 from alws.errors import (
     DataNotFoundError,
     PermissionDenied,
     PlatformMissingError,
     ProductError,
+    ReleaseStateError,
 )
 from alws.perms import actions
 from alws.perms.authorization import can_perform
 from alws.crud.user import get_user
-from alws.release_planner import get_releaser_class
+from alws.release_planner import get_releaser_class, is_lock_not_available
 from alws.schemas import release_schema
 
 RELEASES_PER_PAGE = 10
+
+
+class ReleaseClaim(typing.NamedTuple):
+    # the start time of the task, which it gets to check it owns the release
+    claim: str
+    previous_status: ReleaseStatus
+    previous_started_at: typing.Optional[datetime.datetime]
+
+
+# a release in progress for longer than its task may run has lost its task
+STALE_RELEASE_AGE = datetime.timedelta(
+    milliseconds=DRAMATIQ_TASK_TIMEOUT,
+    minutes=15,
+)
+COMMITTABLE_STATUSES = (
+    ReleaseStatus.SCHEDULED,
+    ReleaseStatus.FAILED,
+    ReleaseStatus.REVERTED,
+)
+REVERTIBLE_STATUSES = (
+    ReleaseStatus.COMPLETED,
+    ReleaseStatus.FAILED,
+)
 
 __all__ = [
     "get_releases",
@@ -255,6 +282,8 @@ async def commit_release(
     db: AsyncSession,
     release_id: int,
     user_id: int,
+    claim: typing.Optional[str] = None,
+    claim_holder: typing.Optional[dict] = None,
 ) -> typing.List[typing.Tuple[str, int]]:
     release = (
         (
@@ -267,7 +296,15 @@ async def commit_release(
     )
     product = await __get_product(db, release.product_id)
     releaser = get_releaser_class(product)(db)
-    release, _ = await releaser.commit_release(release_id, user_id)
+    release, message = await releaser.commit_release(
+        release_id,
+        user_id,
+        claim,
+        claim_holder,
+    )
+    if message is None:
+        # another task owns the release
+        return []
     for perf_stat in release.performance_stats:
         new_stats = copy.deepcopy(perf_stat.statistics)
         new_stats.update(**releaser.stats)
@@ -280,13 +317,142 @@ async def revert_release(
     db: AsyncSession,
     release_id: int,
     user_id: int,
+    claim: typing.Optional[str] = None,
+    claim_holder: typing.Optional[dict] = None,
 ):
     release = await get_releases(db, release_id=release_id)
     if not release:
         raise DataNotFoundError(f"{release_id=} not found")
     product = await __get_product(db, release.product_id)
     releaser = get_releaser_class(product)(db)
-    await releaser.revert_release(release_id, user_id)
+    await releaser.revert_release(release_id, user_id, claim, claim_holder)
+
+
+async def claim_release(
+    db: AsyncSession,
+    release_id: int,
+    statuses: typing.Sequence[ReleaseStatus],
+    action: str,
+) -> ReleaseClaim:
+    """
+    Marks the release in progress if its status is one of the statuses, or
+    if it has been in progress for longer than a task may run, and commits
+    that. Returns the claim to pass to the task, its start time, with what
+    the release was before. A release a running task holds locked is
+    refused at once.
+    """
+    now = datetime.datetime.utcnow()
+    stale_before = now - STALE_RELEASE_AGE
+    try:
+        current = (
+            await db.execute(
+                select(models.Release.status, models.Release.started_at)
+                .where(models.Release.id == release_id)
+                .with_for_update(nowait=True)
+            )
+        ).first()
+    except DBAPIError as error:
+        if is_lock_not_available(error):
+            raise ReleaseStateError(
+                "The release is being committed or reverted"
+            ) from error
+        raise
+    claimable = current is not None and (
+        current.status in statuses
+        or (
+            current.status == ReleaseStatus.IN_PROGRESS
+            and (
+                current.started_at is None
+                or current.started_at < stale_before
+            )
+        )
+    )
+    if not claimable:
+        allowed = ", ".join(status.name.lower() for status in statuses)
+        raise ReleaseStateError(
+            f"Only a release that is {allowed} can be {action}"
+        )
+    await db.execute(
+        update(models.Release)
+        .where(models.Release.id == release_id)
+        .values(status=ReleaseStatus.IN_PROGRESS, started_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    # the task reads the release in its own session
+    await db.commit()
+    return ReleaseClaim(
+        claim=now.isoformat(),
+        previous_status=current.status,
+        previous_started_at=current.started_at,
+    )
+
+
+async def release_claim(db: AsyncSession, release_id: int, claim: ReleaseClaim):
+    """
+    Puts back the release as it was before the claim of a task that could
+    not be queued.
+    """
+    await db.execute(
+        update(models.Release)
+        .where(
+            models.Release.id == release_id,
+            models.Release.status == ReleaseStatus.IN_PROGRESS,
+            models.Release.started_at
+            == datetime.datetime.fromisoformat(claim.claim),
+        )
+        .values(
+            status=claim.previous_status,
+            started_at=claim.previous_started_at,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+
+
+async def mark_release_failed(
+    db: AsyncSession,
+    release_id: int,
+    claim: typing.Optional[str],
+    message: str,
+    claim_holder: typing.Optional[dict] = None,
+):
+    """
+    Marks failed a release whose task was stopped, if the task still owned
+    the release: by the claim it was queued with, or by the one it took
+    when it started.
+    """
+    conditions = [
+        models.Release.id == release_id,
+        models.Release.status == ReleaseStatus.IN_PROGRESS,
+    ]
+    claims = {
+        value
+        for value in (claim, (claim_holder or {}).get("claim"))
+        if value is not None
+    }
+    if claims:
+        conditions.append(
+            models.Release.started_at.in_(
+                [datetime.datetime.fromisoformat(value) for value in claims]
+            ),
+        )
+    release = (
+        (
+            await db.execute(
+                select(models.Release).where(*conditions).with_for_update()
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if release is None:
+        return
+    plan = copy.deepcopy(release.plan or {})
+    plan["last_log"] = message
+    release.plan = plan
+    release.status = ReleaseStatus.FAILED
+    release.finished_at = datetime.datetime.utcnow()
+    await db.flush()
 
 
 async def check_release_permission(

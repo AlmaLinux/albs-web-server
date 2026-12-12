@@ -2,12 +2,10 @@ import typing
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi_sqla import AsyncSessionDependency
-from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import models
 from alws.auth import get_current_user
-from alws.constants import ReleaseStatus
 from alws.crud import release as r_crud
 from alws.dependencies import get_async_db_key
 from alws.dramatiq import execute_release_plan, revert_release
@@ -113,17 +111,35 @@ async def commit_release(
     user: models.User = Depends(get_current_user),
 ):
     await _check_release_permission(db, release_id, user)
-    # it's ugly hack for updating release status before execution in background
-    await db.execute(
-        update(models.Release)
-        .where(
-            models.Release.id == release_id,
-        )
-        .values(status=ReleaseStatus.IN_PROGRESS)
+    await _start_release_task(
+        db,
+        release_id,
+        user,
+        r_crud.COMMITTABLE_STATUSES,
+        "committed",
+        execute_release_plan,
     )
-    await db.flush()
-    execute_release_plan.send(release_id, user.id)
     return {"message": "Release plan execution has been started"}
+
+
+async def _start_release_task(
+    db: AsyncSession,
+    release_id: int,
+    user: models.User,
+    statuses,
+    action: str,
+    actor,
+):
+    """
+    Marks the release in progress before the task runs in background, and
+    gives the task the claim on the release.
+    """
+    claim = await r_crud.claim_release(db, release_id, statuses, action)
+    try:
+        actor.send(release_id, user.id, claim.claim)
+    except Exception:
+        await r_crud.release_claim(db, release_id, claim)
+        raise
 
 
 @router.post(
@@ -136,16 +152,14 @@ async def revert_db_release(
     user: models.User = Depends(get_current_user),
 ):
     await _check_release_permission(db, release_id, user)
-    # it's ugly hack for updating release status before execution in background
-    await db.execute(
-        update(models.Release)
-        .where(
-            models.Release.id == release_id,
-        )
-        .values(status=ReleaseStatus.IN_PROGRESS)
+    await _start_release_task(
+        db,
+        release_id,
+        user,
+        r_crud.REVERTIBLE_STATUSES,
+        "reverted",
+        revert_release,
     )
-    await db.flush()
-    revert_release.send(release_id, user.id)
     return {"message": "Release plan revert has been started"}
 
 
