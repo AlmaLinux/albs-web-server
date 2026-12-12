@@ -499,3 +499,45 @@ class TestAssociateNeedsVerification(BaseAsyncTestCase):
         assert (
             response.status_code == self.status_codes.HTTP_403_FORBIDDEN
         ), response.text
+
+
+class TestNonCommunityProductCreate(BaseAsyncTestCase):
+    """
+    Releases of a product that is not a community one go to the platform's
+    production repositories, so only a superuser may create one.
+    """
+
+    user_id = CUSTOM_USER_ID
+
+    async def test_user_cannot_create(self, async_session: AsyncSession):
+        payload = TestProductCreatePermission.payload(
+            'perm-not-community', CUSTOM_USER_ID
+        ).model_dump()
+        payload['is_community'] = False
+        response = await self.make_request(
+            'post', '/api/v1/products/', json=payload
+        )
+        assert (
+            response.status_code == self.status_codes.HTTP_403_FORBIDDEN
+        ), response.text
+        assert not (
+            (
+                await async_session.execute(
+                    select(models.Product).where(
+                        models.Product.name == 'perm-not-community'
+                    )
+                )
+            )
+            .scalars()
+            .first()
+        )
+
+    async def test_superuser_passes_the_check(
+        self, async_session: AsyncSession
+    ):
+        admin = await get_or_create_user(async_session, ADMIN_USER_ID)
+        payload = TestProductCreatePermission.payload(
+            'perm-not-community', CUSTOM_USER_ID
+        )
+        payload.is_community = False
+        await _check_product_create(async_session, payload, admin)

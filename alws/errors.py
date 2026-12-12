@@ -49,6 +49,10 @@ class ReleaseLogicError(Exception):
     pass
 
 
+class ReleaseStateError(Exception):
+    """The release is not in a state that allows the operation."""
+
+
 class BuildAlreadySignedError(ValueError):
     pass
 

@@ -11,6 +11,10 @@ class Settings(BaseSettings):
     pulp_host: str = 'http://pulp'
     pulp_user: str = 'admin'
     pulp_password: str = 'admin'
+    # Origin (scheme://host[:port]) Pulp serves repository content from, if
+    # it isn't the origin of pulp_host. The Pulp credentials are sent only
+    # to these two origins.
+    pulp_content_origin: Optional[str] = None
     pulp_export_path: str = '/srv/exports'
     # Package layout of the exportable (production and product) repositories.
     # Build repositories keep the pulp_rpm default.

@@ -247,6 +247,26 @@ def get_rpm_packages_from_repository(
         return pulp_db.execute(query).scalars().all()
 
 
+def get_content_ids_in_repository(
+    repo_id: uuid.UUID,
+    content_ids: typing.Iterable[uuid.UUID],
+) -> typing.Set[uuid.UUID]:
+    """
+    Returns those of the content units that the latest version of the
+    repository holds.
+    """
+    content_ids = list(content_ids)
+    if not content_ids:
+        return set()
+    query = select(CoreRepositoryContent.content_id).where(
+        CoreRepositoryContent.repository_id == repo_id,
+        CoreRepositoryContent.version_removed_id.is_(None),
+        CoreRepositoryContent.content_id.in_(content_ids),
+    )
+    with open_session(key="pulp") as pulp_db:
+        return set(pulp_db.execute(query).scalars().all())
+
+
 def get_rpm_packages_by_ids(
     pulp_pkg_ids: typing.List[uuid.UUID],
     pkg_fields: typing.List[typing.Any],
