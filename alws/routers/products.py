@@ -62,9 +62,18 @@ async def _check_product_create(
     Only a superuser creates a product on behalf of someone else. A product
     joins the team named after it when that team exists already, so creating
     one must not let a user attach products to a team they can't manage.
+
+    A product that isn't a community one is released by the AlmaLinux
+    release planner to the platform production repositories, so only a
+    superuser may create one.
     """
     if user.is_superuser:
         return
+    if not product.is_community:
+        # not deny(): report-only mode must not let this through
+        raise PermissionDenied(
+            'Only a superuser can create a product that is not a community one'
+        )
     product.owner_id = user.id
     existing_teams = await get_teams(db, name=f'{product.name}_team')
     if not existing_teams:

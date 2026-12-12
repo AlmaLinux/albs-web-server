@@ -76,6 +76,38 @@ class TestBuildsEndpoints(BaseAsyncTestCase):
         message = f"Cannot create modular build:\n{response.text}"
         assert response.status_code == self.status_codes.HTTP_200_OK, message
 
+    @pytest.mark.parametrize(
+        "mock_options",
+        [
+            {"definitions": {"foo": '1"""\nimport os\n"""'}},
+            {"yum_exclude": ["foo;id"]},
+        ],
+    )
+    async def test_create_build_with_unsafe_mock_options(
+        self,
+        build_payload,
+        mock_options,
+    ):
+        for payload in (
+            {**build_payload, "mock_options": mock_options},
+            {
+                **build_payload,
+                "tasks": [
+                    {**task, "mock_options": mock_options}
+                    for task in build_payload["tasks"]
+                ],
+            },
+        ):
+            response = await self.make_request(
+                "post",
+                "/api/v1/builds/",
+                json=payload,
+            )
+            assert (
+                response.status_code
+                == self.status_codes.HTTP_422_UNPROCESSABLE_ENTITY
+            ), response.text
+
     async def test_create_modular_build_with_wrong_payload(
         self,
         nonvalid_modular_build_payload,

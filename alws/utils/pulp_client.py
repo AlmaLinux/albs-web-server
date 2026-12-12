@@ -25,6 +25,22 @@ from alws.utils.file_utils import hash_content, hash_file
 from alws.utils.ids import get_random_unique_version
 
 PULP_SEMAPHORE = asyncio.Semaphore(20)
+DEFAULT_PORTS = {'http': 80, 'https': 443}
+
+
+def get_url_origin(url: str) -> typing.Optional[typing.Tuple[str, str, int]]:
+    """
+    Returns (scheme, host, port) of an absolute http(s) URL, or None.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in DEFAULT_PORTS or not parsed.hostname:
+        return None
+    return scheme, parsed.hostname.lower(), port or DEFAULT_PORTS[scheme]
 
 
 async def parse_json_response(response, url: str) -> dict:
@@ -58,6 +74,14 @@ class PulpClient:
         self._username = username
         self._password = password
         self._auth = aiohttp.BasicAuth(self._username, self._password)
+        self._trusted_origins = {
+            origin
+            for origin in (
+                get_url_origin(host),
+                get_url_origin(settings.pulp_content_origin or ''),
+            )
+            if origin is not None
+        }
         self._current_transaction = None
         self._retry_options = ExponentialRetry(
             exceptions={asyncio.TimeoutError, ClientResponseError}
@@ -501,10 +525,25 @@ class PulpClient:
 
         return reference, sha256
 
+    def get_auth(self, url: str) -> typing.Optional[aiohttp.BasicAuth]:
+        """
+        Returns the Pulp credentials if the URL is on a Pulp origin.
+
+        URLs come from repositories, plans and build nodes as well, so the
+        credentials must not follow them to any other host.
+        """
+        origin = get_url_origin(url)
+        if origin is not None and origin in self._trusted_origins:
+            return self._auth
+        return None
+
     async def get_repo_modules_yaml(self, url: str):
         repomd_url = urllib.parse.urljoin(url, "repodata/repomd.xml")
-        async with aiohttp.ClientSession(auth=self._auth) as session:
-            async with session.get(repomd_url) as response:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                repomd_url,
+                auth=self.get_auth(repomd_url),
+            ) as response:
                 repomd_xml = await response.text()
                 response.raise_for_status()
             res = re.search(r"repodata/[\w\d]+-modules.yaml", repomd_xml)
@@ -512,7 +551,10 @@ class PulpClient:
                 return
             modules_path = res.group()
             modules_url = urllib.parse.urljoin(url, modules_path)
-            async with session.get(modules_url) as response:
+            async with session.get(
+                modules_url,
+                auth=self.get_auth(modules_url),
+            ) as response:
                 modules_yaml = await response.text()
                 response.raise_for_status()
                 return modules_yaml
@@ -1077,6 +1119,8 @@ class PulpClient:
             full_url = endpoint
         else:
             full_url = urllib.parse.urljoin(self._host, endpoint)
+        # an absolute href, e.g. reported by a build node, replaces the host
+        auth = self.get_auth(full_url)
         async with self.semaphore or PULP_SEMAPHORE:
             if method.lower() == "get":
                 async with RetryClient(
@@ -1088,7 +1132,7 @@ class PulpClient:
                         json=json,
                         data=data,
                         headers=headers,
-                        auth=self._auth,
+                        auth=auth,
                     )
                     if raw:
                         return {"result": await response.text()}
@@ -1103,7 +1147,7 @@ class PulpClient:
                     json=json,
                     data=data,
                     headers=headers,
-                    auth=self._auth,
+                    auth=auth,
                 ) as response:
                     if raw:
                         return {"result": await response.text()}

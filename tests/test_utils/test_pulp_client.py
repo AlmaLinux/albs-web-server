@@ -7,6 +7,8 @@ from alws.utils.pulp_client import PulpClient
 from tests.test_utils.pulp_utils import get_repo_href
 
 TASK_HREF = '/pulp/api/v3/tasks/fd754c2e-3b6c-4d69-9417-6d7f5bdf1e28/'
+# the autouse disable_pulp_requests fixture replaces it in every test
+REAL_REQUEST = PulpClient.request
 
 
 @pytest.fixture
@@ -103,3 +105,81 @@ async def test_update_rpm_repository(pulp_requests):
     )
     assert pulp_requests == [('PATCH', repo_href, {'layout': 'flat'})]
     assert task['pulp_href'] == TASK_HREF
+
+
+class FakeResponse:
+    status = 200
+
+    async def text(self):
+        return '{}'
+
+    async def json(self, **kwargs):
+        return {}
+
+    def raise_for_status(self):
+        pass
+
+
+class FakeRequest:
+    def __init__(self, sent: list, url: str, auth):
+        sent.append((url, auth))
+
+    async def __aenter__(self):
+        return FakeResponse()
+
+    async def __aexit__(self, *args):
+        return False
+
+
+@pytest.fixture
+def sent_requests(monkeypatch) -> List[Tuple[str, object]]:
+    sent = []
+
+    def request(method, url, auth=None, **kwargs):
+        return FakeRequest(sent, url, auth)
+
+    async def parse_json_response(response, url):
+        return {}
+
+    monkeypatch.setattr(PulpClient, 'request', REAL_REQUEST)
+    monkeypatch.setattr('alws.utils.pulp_client.aiohttp.request', request)
+    monkeypatch.setattr(
+        'alws.utils.pulp_client.parse_json_response',
+        parse_json_response,
+    )
+    return sent
+
+
+@pytest.mark.parametrize(
+    'endpoint, has_auth',
+    [
+        ('pulp/api/v3/tasks/', True),
+        ('/pulp/api/v3/tasks/', True),
+        ('http://pulp/pulp/api/v3/tasks/', True),
+        ('http://pulp:80/pulp/api/v3/tasks/', True),
+        ('http://evil.example.com/pulp/api/v3/tasks/', False),
+        ('https://pulp/pulp/api/v3/tasks/', False),
+        ('http://pulp:8080/pulp/api/v3/tasks/', False),
+        ('//evil.example.com/pulp/api/v3/tasks/', False),
+    ],
+)
+@pytest.mark.anyio
+async def test_credentials_go_to_pulp_only(
+    sent_requests: list,
+    endpoint: str,
+    has_auth: bool,
+):
+    await make_pulp_client().request('POST', endpoint)
+    [(url, auth)] = sent_requests
+    assert (auth is not None) == has_auth, url
+
+
+def test_content_origin_gets_credentials(monkeypatch):
+    monkeypatch.setattr(
+        'alws.utils.pulp_client.settings.pulp_content_origin',
+        'https://content.example.com',
+    )
+    client = make_pulp_client()
+    assert client.get_auth('https://content.example.com:443/pulp/content/')
+    assert client.get_auth('http://pulp/pulp/content/')
+    assert client.get_auth('https://other.example.com/pulp/content/') is None

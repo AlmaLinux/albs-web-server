@@ -218,6 +218,7 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
 
     async def test_commit_release(
         self,
+        get_pulp_packages_info,
         async_session: AsyncSession,
         base_product: models.Product,
         create_release_errata: models.NewErrataRecord,
@@ -328,6 +329,7 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
 
     async def test_commit_community_release(
         self,
+        get_pulp_packages_info,
         async_session: AsyncSession,
         user_product: models.Product,
         modify_repository,
@@ -403,6 +405,8 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
 
     async def test_revert_release(
         self,
+        get_pulp_packages_info,
+        repositories_hold_release_packages,
         async_session: AsyncSession,
         base_product: models.Product,
         modify_repository,
@@ -419,6 +423,12 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
             for row in response.json()
             if row["product"]["id"] == base_product.id
         )["id"]
+        response = await self.make_request(
+            "post",
+            f"/api/v1/releases/{release_id}/revert/",
+        )
+        message = f"Cannot revert release:\n{response.text}"
+        assert response.status_code == self.status_codes.HTTP_200_OK, message
         await revert_release(async_session, release_id, self.user_id)
         await async_session.commit()
         response = await self.make_request(
@@ -467,6 +477,8 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
 
     async def test_revert_community_release(
         self,
+        get_pulp_packages_info,
+        repositories_hold_release_packages,
         async_session: AsyncSession,
         user_product: models.Product,
         modify_repository,
@@ -483,6 +495,12 @@ class TestReleasesEndpoints(BaseAsyncTestCase):
             for row in response.json()
             if row["product"]["id"] == user_product.id
         )["id"]
+        response = await self.make_request(
+            "post",
+            f"/api/v1/releases/{release_id}/revert/",
+        )
+        message = f"Cannot revert release:\n{response.text}"
+        assert response.status_code == self.status_codes.HTTP_200_OK, message
         await revert_release(async_session, release_id, self.user_id)
         await async_session.commit()
         response = await self.make_request(

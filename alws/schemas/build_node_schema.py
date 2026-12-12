@@ -3,6 +3,7 @@ import typing
 from pydantic import BaseModel
 
 from alws.utils.debuginfo import is_debuginfo_rpm
+from alws.utils.mock_options import filter_mock_options
 
 __all__ = ['Task']
 
@@ -38,19 +39,19 @@ class TaskPlatform(BaseModel):
     data: typing.Dict[str, typing.Any]
 
     def add_mock_options(self, options):
-        for k, v in options.items():
+        # the build node writes these values into the mock configuration,
+        # so whatever wasn't checked on build creation is checked here
+        for k, v in filter_mock_options(options).items():
             if k == 'target_arch':
-                self.data['mock'][k] = v
+                if v:
+                    self.data['mock'][k] = v
             elif k == 'module_enable':
                 if not self.data['mock'].get(k):
                     self.data['mock'][k] = []
-                if isinstance(v, list):
-                    self.data['mock'][k].extend(v)
-                else:
-                    self.data['mock'][k].append(v)
+                self.data['mock'][k].extend(v)
                 self.data['mock'][k] = list(set(self.data['mock'][k]))
             elif k == 'yum_exclude':
-                old_exclude = self.data['yum'].get('exclude', '')
+                old_exclude = self.data['yum'].get('exclude') or ''
                 full_exclude = f'{old_exclude} {" ".join(v)}'.strip()
                 self.data['yum']['exclude'] = (
                     full_exclude if full_exclude else None
@@ -58,9 +59,8 @@ class TaskPlatform(BaseModel):
             elif k in ('with', 'without'):
                 for i in v:
                     self.data['definitions'][f'_{k}_{i}'] = f'--{k}-{i}'
-            elif isinstance(v, dict):
-                for v_k, v_v in v.items():
-                    self.data['definitions'][v_k] = v_v
+            elif k == 'definitions':
+                self.data['definitions'].update(v)
 
     class Config:
         from_attributes = True
