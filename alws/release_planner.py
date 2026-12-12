@@ -7,9 +7,11 @@ import traceback
 import typing
 from abc import ABCMeta, abstractmethod
 from collections import defaultdict
+from types import SimpleNamespace
 
 from immudb_wrapper import ImmudbWrapper
 from sqlalchemy import or_, tuple_, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
@@ -36,6 +38,7 @@ from alws.errors import (
     MissingRepository,
     PermissionDenied,
     ReleaseLogicError,
+    ReleaseStateError,
     SignError,
 )
 from alws.perms import actions
@@ -53,7 +56,7 @@ from alws.utils.measurements import (
     measure_stage,
     record_stage,
 )
-from alws.utils.modularity import IndexWrapper, ModuleWrapper
+from alws.utils.modularity import IndexWrapper
 from alws.utils.parsing import (
     clean_release,
     get_clean_distr_name,
@@ -61,6 +64,7 @@ from alws.utils.parsing import (
 )
 from alws.utils.pulp_client import PulpClient
 from alws.utils.pulp_utils import (
+    get_content_ids_in_repository,
     get_rpm_packages_by_ids,
     get_rpm_packages_from_repositories,
     get_rpm_packages_from_repository,
@@ -75,6 +79,34 @@ BEHOLDER_PLAN_STAGES = (
 
 # plan packages grouped by name, version and cleaned release
 GroupedRpms = typing.Dict[typing.Tuple[str, str, str], typing.List[dict]]
+# name, stream, version, context and arch of a module
+ModuleKey = typing.Tuple[str, str, str, str, str]
+
+
+class PartialRevertError(ReleaseLogicError):
+    """Packages were removed from some repositories only."""
+
+    def __init__(self, message: str, removed_hrefs: typing.List[str]):
+        super().__init__(message)
+        self.removed_hrefs = removed_hrefs
+
+
+def is_lock_not_available(error: DBAPIError) -> bool:
+    """
+    Tells if the error is PostgreSQL's lock_not_available, raised by
+    SELECT ... FOR UPDATE NOWAIT for a row another transaction locks.
+    """
+    orig = getattr(error, "orig", None)
+    code = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+    return code == "55P03"
+
+
+def _as_float(value: str) -> typing.Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
 
 __all__ = [
     "CommunityReleasePlanner",
@@ -103,6 +135,10 @@ class BaseReleasePlanner(metaclass=ABCMeta):
                 public_key_file=settings.immudb_public_key_file,
             )
         self.stats = {}
+        # the user who commits the release
+        self._release_user: typing.Optional[models.User] = None
+        # the release the task works on, and the claim it holds on it
+        self._claim: typing.Optional[str] = None
         # (record_id, platform_id) of errata records that should be released
         # once the release commit is stored in the DB
         self.errata_to_release: typing.List[typing.Tuple[str, int]] = []
@@ -111,6 +147,8 @@ class BaseReleasePlanner(metaclass=ABCMeta):
         self,
         release_id: int,
         user_id: int,
+        claim: typing.Optional[str] = None,
+        claim_holder: typing.Optional[dict] = None,
     ):
         message = "Successfully reverted release"
         logging.info("Start reverting release: %d", release_id)
@@ -118,6 +156,12 @@ class BaseReleasePlanner(metaclass=ABCMeta):
         release = await self.get_release_for_update(release_id)
         if not release:
             raise DataNotFoundError(f"{release_id=} not found")
+        if not await self.start_task(release, claim, claim_holder):
+            logging.warning(
+                "Release %d is not reverted: another task took it over",
+                release_id,
+            )
+            return
 
         if not can_perform(release, user, actions.ReleaseToProduct.name):
             raise PermissionDenied(
@@ -125,52 +169,729 @@ class BaseReleasePlanner(metaclass=ABCMeta):
             )
         try:
             await self.revert_release_plan(release)
-        except Exception as e:
+        except Exception:
             message = f"Cannot revert release:\n{traceback.format_exc()}"
             release.status = ReleaseStatus.FAILED
             logging.exception("Cannot revert release: %d", release_id)
-            raise e
+        if not await self.still_owns_release(release, self._claim):
+            return
         # for updating release plan, we should use deepcopy
         release_plan = copy.deepcopy(release.plan)
         release_plan["last_log"] = message
         release.plan = release_plan
+        release.finished_at = datetime.datetime.utcnow()
         await self.db.flush()
-        logging.info("Successfully reverted release: %s", release_id)
+        logging.info("Release %d revert finished: %s", release_id, message)
+
+    @staticmethod
+    def owns_release(
+        release: models.Release,
+        claim: typing.Optional[str],
+    ) -> bool:
+        """
+        Says if a commit or revert task may act on the release.
+
+        The endpoint marks the release in progress and passes its start time
+        to the task as the claim. A newer claim means that the release was
+        given to a newer task, e.g. because this one was stuck. Tasks queued
+        without a claim act on any release in progress.
+        """
+        if release.status != ReleaseStatus.IN_PROGRESS:
+            return False
+        if claim is None:
+            return True
+        return (
+            release.started_at is not None
+            and release.started_at.isoformat() == claim
+        )
+
+    async def start_task(
+        self,
+        release: models.Release,
+        claim: typing.Optional[str],
+        claim_holder: typing.Optional[dict],
+    ) -> bool:
+        """
+        Takes over the release locked for update if the task owns it.
+
+        The start time of the task replaces that of the claim, so that the
+        release counts as stale only once the task itself may have run for
+        too long, however long it waited in the queue. The new claim is put
+        in the claim holder, for the worker to mark the release failed with.
+        """
+        if not self.owns_release(release, claim):
+            return False
+        release.started_at = datetime.datetime.utcnow()
+        self._claim = release.started_at.isoformat()
+        if claim_holder is not None:
+            claim_holder["claim"] = self._claim
+        await self.db.flush()
+        return True
+
+    async def still_owns_release(
+        self,
+        release: models.Release,
+        claim: typing.Optional[str],
+    ) -> bool:
+        """
+        Locks the release again before the result is written, in case the
+        session committed meanwhile, e.g. while errata were processed.
+        Discards the changes of the session if a newer task owns it.
+        """
+        # the new status of the release must not be flushed before the
+        # stored one is read
+        with self.db.no_autoflush:
+            current = (
+                await self.db.execute(
+                    select(models.Release.status, models.Release.started_at)
+                    .where(models.Release.id == release.id)
+                    .with_for_update()
+                )
+            ).first()
+        owned = current is not None and self.owns_release(
+            SimpleNamespace(status=current.status, started_at=current.started_at),
+            claim,
+        )
+        if not owned:
+            logging.warning(
+                "Result of release %d is dropped: another task took it over",
+                release.id,
+            )
+            await self.db.rollback()
+        return owned
+
+    def get_release_repositories(
+        self,
+        release: models.Release,
+    ) -> typing.Dict[int, models.Repository]:
+        """
+        Returns the repositories the release may change, by ID.
+        """
+        raise NotImplementedError()
+
+    def find_release_repository(
+        self,
+        release: models.Release,
+        repository: dict,
+    ) -> typing.Optional[models.Repository]:
+        """
+        Returns the repository a plan entry stands for, or None if it isn't
+        one the release may change. Commit and revert use the same lookup,
+        so a revert removes packages from the repository they were added to.
+        """
+        raise NotImplementedError()
+
+    def get_release_repository(
+        self,
+        release: models.Release,
+        repository: dict,
+    ) -> models.Repository:
+        repo = self.find_release_repository(release, repository)
+        if repo is None:
+            raise MissingRepository(
+                f"Repository {repository.get('name')} "
+                f"({repository.get('arch')}) is not a repository "
+                "the release can be committed to"
+            )
+        return repo
 
     async def remove_packages_from_repositories(
         self,
         release: models.Release,
-    ) -> typing.Tuple[typing.List[str], typing.List[str]]:
-        pkgs_to_remove = []
-        repo_ids_to_remove = []
-        for pkg_dict in release.plan.get("packages", []):
-            pkg_href = pkg_dict.get("package", {}).get("artifact_href", "")
-            repo_ids = [repo["id"] for repo in pkg_dict.get("repositories", [])]
-            if not pkg_href or not repo_ids:
-                continue
-            pkgs_to_remove.append(pkg_href)
-            repo_ids_to_remove.extend(repo_ids)
+    ) -> typing.Tuple[typing.List[str], typing.List[int]]:
+        """
+        Removes from Pulp what the commit of the release added, as its plan
+        says: the packages of the release build tasks, from the plan
+        repositories that hold them. Another package of the same name and
+        version that the commit found in a repository, href_from_repo,
+        stays; the plan can't name another package to remove either.
 
-        db_repos = await self.db.execute(
-            select(models.Repository).where(
-                models.Repository.id.in_(repo_ids_to_remove),
-            )
+        Returns the packages of the plan no plan repository holds any more,
+        and the repositories changed.
+
+        Every repository of the plan the revert changes or could have
+        changed is published, so that a revert run again after a failed
+        publication publishes it.
+        """
+        repos_by_id = self.get_release_repositories(release)
+        own_hrefs = await self.get_release_artifact_hrefs(
+            release,
+            own_tasks_only=True,
         )
-        modify_tasks = []
-        publish_tasks = []
-        for repo in db_repos.scalars().all():
-            modify_tasks.append(
+        planned = defaultdict(list)
+        for pkg_dict in release.plan.get("packages", []):
+            package = pkg_dict.get("package", {})
+            if package.get("artifact_href") not in own_hrefs:
+                continue
+            hrefs = [package["artifact_href"]]
+            for repository in pkg_dict.get("repositories", []):
+                repo = self.find_release_repository(release, repository)
+                if repo is None:
+                    continue
+                planned[repo.id].extend(
+                    href for href in hrefs if href not in planned[repo.id]
+                )
+        removals = {}
+        for repo_id, hrefs in planned.items():
+            present = await self.get_hrefs_in_repository(
+                repos_by_id[repo_id].pulp_href,
+                hrefs,
+            )
+            removals[repo_id] = [href for href in hrefs if href in present]
+        repo_ids = [repo_id for repo_id, hrefs in removals.items() if hrefs]
+        results = await asyncio.gather(
+            *(
                 self.pulp_client.modify_repository(
-                    repo.pulp_href,
-                    remove=pkgs_to_remove,
+                    repos_by_id[repo_id].pulp_href,
+                    remove=removals[repo_id],
+                )
+                for repo_id in repo_ids
+            ),
+            return_exceptions=True,
+        )
+        failed = {
+            repo_id: result
+            for repo_id, result in zip(repo_ids, results)
+            if isinstance(result, BaseException)
+        }
+        changed = [repo_id for repo_id in repo_ids if repo_id not in failed]
+        await asyncio.gather(*(
+            self.pulp_client.create_rpm_publication(
+                repos_by_id[repo_id].pulp_href,
+            )
+            for repo_id in removals
+            if repo_id not in failed
+        ))
+        # The packages that no plan repository holds any more are those
+        # whose errata are reset, also those an earlier attempt removed: a
+        # package that is still in a repository the revert failed for
+        # isn't removed, its errata stay as they are
+        left_hrefs = {href for repo_id in failed for href in removals[repo_id]}
+        removed_hrefs = list(dict.fromkeys(
+            href
+            for hrefs in planned.values()
+            for href in hrefs
+            if href not in left_hrefs
+        ))
+        if failed:
+            errors = "; ".join(str(error) for error in failed.values())
+            raise PartialRevertError(
+                "Packages were removed from these repositories: "
+                f"{self.repo_names(repos_by_id, changed)}, but not from "
+                f"these ones: {self.repo_names(repos_by_id, failed)}: "
+                f"{errors}",
+                removed_hrefs,
+            )
+        return removed_hrefs, changed
+
+    @staticmethod
+    def repo_names(
+        repos_by_id: typing.Dict[int, models.Repository],
+        repo_ids: typing.Iterable[int],
+    ) -> str:
+        return ", ".join(repos_by_id[repo_id].name for repo_id in repo_ids)
+
+    async def get_release_packages_info(
+        self,
+        release: models.Release,
+    ) -> typing.Dict[str, typing.Dict[str, typing.Any]]:
+        """
+        Returns the packages the release can release, by artifact href,
+        with their data taken from the database and Pulp.
+
+        These are the RPMs of the release builds, of its build tasks if it
+        names them, built for the release platform or a compatible one.
+        """
+        self.compatible_release_platforms = (
+            await release.platform.get_compatible_release_platforms(self.db)
+        )
+        task_ids = set(release.build_task_ids or ())
+
+        def rpm_options(relationship, rpm_class):
+            return (
+                selectinload(relationship)
+                .selectinload(rpm_class.artifact)
+                .selectinload(models.BuildTaskArtifact.build_task)
+                .selectinload(models.BuildTask.platform)
+            )
+
+        builds = (
+            (
+                await self.db.execute(
+                    select(models.Build)
+                    .where(models.Build.id.in_(release.build_ids))
+                    .options(
+                        rpm_options(
+                            models.Build.source_rpms,
+                            models.SourceRpm,
+                        ),
+                        rpm_options(
+                            models.Build.binary_rpms,
+                            models.BinaryRpm,
+                        ),
+                        selectinload(models.Build.binary_rpms)
+                        .selectinload(models.BinaryRpm.source_rpm)
+                        .selectinload(models.SourceRpm.artifact),
+                    )
                 )
             )
-            publish_tasks.append(
-                self.pulp_client.create_rpm_publication(repo.pulp_href),
+            .scalars()
+            .all()
+        )
+        build_rpms = [
+            (build, rpm)
+            for build in builds
+            for rpm in (*build.source_rpms, *build.binary_rpms)
+            if (not task_ids or rpm.artifact.build_task_id in task_ids)
+            and self.can_be_released_to_target_platform(
+                artifact_platform=rpm.artifact.build_task.platform,
             )
-        await asyncio.gather(*modify_tasks)
-        await asyncio.gather(*publish_tasks)
-        return pkgs_to_remove, repo_ids_to_remove
+        ]
+        pulp_packages = {
+            package["pulp_href"]: SimpleNamespace(**package)
+            for package in await self.get_pulp_packages_info(
+                [rpm for _, rpm in build_rpms],
+                # the RPMs are filtered already, so they are all asked for
+                list({rpm.artifact.build_task_id for _, rpm in build_rpms}),
+            )
+        }
+        packages = {}
+        for build, rpm in build_rpms:
+            href = rpm.artifact.href
+            pulp_package = pulp_packages.get(href)
+            if pulp_package is None:
+                continue
+            full_name = rpm.artifact.name
+            source_rpm = getattr(rpm, "source_rpm", None)
+            source = source_rpm.artifact.name if source_rpm else None
+            if ".src.rpm" in full_name:
+                source = full_name
+            packages[href] = {
+                "name": pulp_package.name,
+                "epoch": pulp_package.epoch,
+                "version": pulp_package.version,
+                "release": pulp_package.release,
+                "arch": pulp_package.arch,
+                "sha256": pulp_package.sha256,
+                "build_id": build.id,
+                "artifact_href": href,
+                "cas_hash": rpm.artifact.cas_hash,
+                "full_name": full_name,
+                "source": source,
+            }
+        return packages
+
+    @staticmethod
+    def update_plan_packages(
+        plan: dict,
+        packages_info: typing.Dict[str, typing.Dict[str, typing.Any]],
+    ):
+        """
+        Replaces what the plan says about its packages with the data of the
+        database. The plan still chooses the packages, the repositories and
+        the force flags.
+        """
+        for pkg_dict in plan["packages"]:
+            package = pkg_dict["package"]
+            href = package.get("artifact_href")
+            info = packages_info.get(href)
+            if info is None:
+                raise ReleaseLogicError(
+                    f"{package.get('full_name') or href} is not a package of "
+                    "the release"
+                )
+            package.update(copy.deepcopy(info))
+            # set again from the production repositories
+            package["href_from_repo"] = None
+
+    @staticmethod
+    def _artifact_hrefs_query(
+        build_ids: typing.Iterable[int],
+        build_task_ids: typing.Optional[typing.Iterable[int]] = None,
+    ):
+        """
+        Returns the query of the RPM hrefs of the builds, or of their tasks
+        given by build_task_ids, if any are.
+        """
+        query = (
+            select(models.BuildTaskArtifact.href)
+            .join(
+                models.BuildTask,
+                models.BuildTask.id == models.BuildTaskArtifact.build_task_id,
+            )
+            .where(
+                models.BuildTask.build_id.in_(list(build_ids or ())),
+                models.BuildTaskArtifact.type == "rpm",
+            )
+        )
+        if build_task_ids:
+            query = query.where(
+                models.BuildTask.id.in_(list(build_task_ids)),
+            )
+        return query
+
+    async def get_release_artifact_hrefs(
+        self,
+        release: models.Release,
+        own_tasks_only: bool = False,
+    ) -> typing.Set[str]:
+        """
+        Returns the RPM hrefs of the release builds, with own_tasks_only
+        of the build tasks of the release only.
+        """
+        query = self._artifact_hrefs_query(
+            release.build_ids,
+            release.build_task_ids if own_tasks_only else None,
+        )
+        return set((await self.db.execute(query)).scalars().all())
+
+    async def get_errata_hrefs_to_reset(
+        self,
+        release: models.Release,
+        removed_hrefs: typing.List[str],
+    ) -> typing.List[str]:
+        """
+        Returns the removed hrefs that are artifacts of the release build
+        tasks, those whose errata are reset.
+        """
+        own_hrefs = await self.get_release_artifact_hrefs(
+            release,
+            own_tasks_only=True,
+        )
+        return [href for href in removed_hrefs if href in own_hrefs]
+
+    async def get_hrefs_in_repository(
+        self,
+        repo_href: str,
+        hrefs: typing.Iterable[str],
+    ) -> typing.Set[str]:
+        """
+        Returns those of the content hrefs the repository holds now.
+        """
+        hrefs_by_id = {}
+        for href in hrefs:
+            try:
+                hrefs_by_id[get_uuid_from_pulp_href(href)] = href
+            except (ValueError, IndexError):
+                continue
+        present_ids = get_content_ids_in_repository(
+            get_uuid_from_pulp_href(repo_href),
+            hrefs_by_id,
+        )
+        return {hrefs_by_id[content_id] for content_id in present_ids}
+
+    async def add_to_repositories(
+        self,
+        release: models.Release,
+        packages_by_repo: typing.Dict[int, typing.List[str]],
+        modules_by_repo: typing.Dict[int, typing.List[str]],
+        present_repo_ids: typing.Iterable[int] = (),
+    ):
+        """
+        Adds the packages and modules to the repositories and publishes the
+        repositories of the plan.
+
+        Every repository the plan targets is published, also when the
+        packages were there already, given by present_repo_ids if the plan
+        leaves them out: an earlier attempt may have added them and failed
+        to publish.
+        """
+        repos_by_id = self.get_release_repositories(release)
+        to_add = defaultdict(list)
+        for repo_id, hrefs in packages_by_repo.items():
+            hrefs = list(dict.fromkeys(hrefs))
+            present = await self.get_hrefs_in_repository(
+                repos_by_id[repo_id].pulp_href,
+                hrefs,
+            )
+            to_add[repo_id].extend(href for href in hrefs if href not in present)
+        for repo_id, hrefs in modules_by_repo.items():
+            to_add[repo_id].extend(
+                href for href in hrefs if href not in to_add[repo_id]
+            )
+        to_add = {repo_id: hrefs for repo_id, hrefs in to_add.items() if hrefs}
+
+        repo_ids = list(to_add)
+        results = await asyncio.gather(
+            *(
+                self.pulp_client.modify_repository(
+                    repos_by_id[repo_id].pulp_href,
+                    add=to_add[repo_id],
+                )
+                for repo_id in repo_ids
+            ),
+            return_exceptions=True,
+        )
+        failed = {
+            repo_id: result
+            for repo_id, result in zip(repo_ids, results)
+            if isinstance(result, BaseException)
+        }
+        targets = list(dict.fromkeys([
+            *packages_by_repo,
+            *modules_by_repo,
+            *(
+                repo_id
+                for repo_id in present_repo_ids
+                if repo_id in repos_by_id
+            ),
+        ]))
+        changed = [repo_id for repo_id in targets if repo_id not in failed]
+        # Pulp may have done the change and failed only to report it
+        for repo_id in failed:
+            present = await self.get_hrefs_in_repository(
+                repos_by_id[repo_id].pulp_href,
+                to_add[repo_id],
+            )
+            if present:
+                changed.append(repo_id)
+        await asyncio.gather(*(
+            self.pulp_client.create_rpm_publication(
+                repos_by_id[repo_id].pulp_href,
+            )
+            for repo_id in changed
+        ))
+        if failed:
+            errors = "; ".join(
+                f"{repos_by_id[repo_id].name}: {error!r}"
+                for repo_id, error in failed.items()
+            )
+            not_changed = [
+                repo_id for repo_id in failed if repo_id not in changed
+            ]
+            raise ReleaseLogicError(
+                "Packages were added to these repositories: "
+                f"{self.repo_names(repos_by_id, changed)}, but not to "
+                f"these ones: {self.repo_names(repos_by_id, not_changed)}; "
+                f"Pulp errors: {errors}"
+            ) from next(iter(failed.values()))
+
+    async def get_release_module_keys(
+        self,
+        release: models.Release,
+    ) -> typing.Set[ModuleKey]:
+        """
+        Returns the modules of the release build tasks.
+        """
+        query = (
+            select(models.BuildTask)
+            .where(models.BuildTask.build_id.in_(release.build_ids))
+            .options(selectinload(models.BuildTask.rpm_modules))
+        )
+        if release.build_task_ids:
+            query = query.where(models.BuildTask.id.in_(release.build_task_ids))
+        tasks = (await self.db.execute(query)).scalars().all()
+        return {
+            (
+                module.name,
+                module.stream,
+                str(module.version),
+                module.context,
+                module.arch,
+            )
+            for task in tasks
+            for module in task.rpm_modules
+        }
+
+    async def get_release_repo_module_keys(
+        self,
+        release: models.Release,
+    ) -> typing.Set[ModuleKey]:
+        """
+        Returns the modules of the modules.yaml of the build repositories of
+        the release build tasks, which the plan is made from.
+        """
+        query = (
+            select(models.BuildTask)
+            .where(models.BuildTask.build_id.in_(release.build_ids))
+            .options(
+                selectinload(models.BuildTask.rpm_modules),
+                selectinload(models.BuildTask.build)
+                .selectinload(models.Build.repos)
+                .selectinload(models.Repository.platform),
+            )
+        )
+        if release.build_task_ids:
+            query = query.where(models.BuildTask.id.in_(release.build_task_ids))
+        tasks = (await self.db.execute(query)).scalars().all()
+        repo_urls = [
+            module_repo.url
+            for module_repo in (
+                next(self.iter_module_repos(task), None)
+                for task in tasks
+                if task.rpm_modules
+            )
+            if module_repo is not None
+        ]
+        keys = set()
+        for template in (await self.get_modules_templates(repo_urls)).values():
+            if isinstance(template, BaseException):
+                raise template
+            if not template:
+                continue
+            for module in IndexWrapper.from_template(template).iter_modules():
+                keys.add((
+                    module.name,
+                    module.stream,
+                    str(module.version),
+                    module.context,
+                    module.arch,
+                ))
+        return keys
+
+    @staticmethod
+    def match_release_module(
+        module_info: dict,
+        release_modules: typing.Dict[
+            typing.Tuple[str, str, str],
+            typing.List[ModuleKey],
+        ],
+    ) -> typing.Optional[typing.Dict[str, str]]:
+        """
+        Returns the module of the release a plan module stands for.
+
+        The frontend may round a module version, so when no module matches
+        exactly, the modules of the same name, stream and arch are narrowed
+        by context, then by version compared as a number.
+        """
+        fields = ("name", "stream", "version", "context", "arch")
+        candidates = release_modules.get(
+            (
+                str(module_info.get("name")),
+                str(module_info.get("stream")),
+                str(module_info.get("arch")),
+            ),
+            [],
+        )
+        version = str(module_info.get("version"))
+        context = module_info.get("context")
+        same_context = [key for key in candidates if key[3] == context]
+        matched = [key for key in same_context if key[2] == version]
+        if not matched and len(same_context) == 1:
+            matched = same_context
+        if not matched:
+            try:
+                plan_version = float(version)
+            except ValueError:
+                return None
+            matched = [
+                key
+                for key in same_context
+                if _as_float(key[2]) == plan_version
+            ]
+        if len(matched) != 1:
+            return None
+        return dict(zip(fields, matched[0]))
+
+    async def get_modules_to_add(
+        self,
+        release: models.Release,
+        plan: dict,
+        get_module_repository: typing.Callable[[dict], models.Repository],
+        messages: typing.List[str],
+    ) -> typing.Dict[int, typing.List[str]]:
+        """
+        Returns the Pulp hrefs of the plan modules by repository ID, leaving
+        out modules a repository holds already.
+
+        A plan module must be a module of the release; what is released is
+        the module of the database, and the modules.yaml read is that of the
+        repository in the database.
+        """
+        plan_modules = plan.get("modules") or []
+        if not plan_modules:
+            return {}
+
+        def by_name_stream_arch(keys):
+            result = defaultdict(list)
+            for key in keys:
+                result[(key[0], key[1], key[4])].append(key)
+            return result
+
+        release_modules = by_name_stream_arch(
+            await self.get_release_module_keys(release),
+        )
+        repo_modules = None
+        matched_modules = []
+        for module in plan_modules:
+            module_info = module["module"]
+            db_module = self.match_release_module(module_info, release_modules)
+            if db_module is None:
+                # e.g. a module of a task of the build the release leaves
+                # out: the plan takes every module of the build repository
+                if repo_modules is None:
+                    repo_modules = by_name_stream_arch(
+                        await self.get_release_repo_module_keys(release),
+                    )
+                db_module = self.match_release_module(module_info, repo_modules)
+            if db_module is None:
+                raise ReleaseLogicError(
+                    "Module {name}:{stream}:{version}:{context}:{arch} is "
+                    "not a module of the release".format(
+                        **{
+                            field: module_info.get(field)
+                            for field in (
+                                "name",
+                                "stream",
+                                "version",
+                                "context",
+                                "arch",
+                            )
+                        }
+                    )
+                )
+            repos = [
+                get_module_repository(repository)
+                for repository in module.get("repositories", [])
+            ]
+            matched_modules.append((db_module, repos))
+
+        repo_module_indexes = {}
+        added = defaultdict(set)
+        modules_by_repo = defaultdict(list)
+        for db_module, repos in matched_modules:
+            nsvca = "{name}:{stream}:{version}:{context}:{arch}".format(
+                **db_module
+            )
+            for repo in repos:
+                # for old module releases that have duplicated repos
+                if nsvca in added[repo.id]:
+                    continue
+                added[repo.id].add(nsvca)
+                index = repo_module_indexes.get(repo.id)
+                if index is None:
+                    template = await self.pulp_client.get_repo_modules_yaml(
+                        repo.url,
+                    )
+                    index = IndexWrapper()
+                    if template:
+                        index = IndexWrapper.from_template(template)
+                    repo_module_indexes[repo.id] = index
+                if any(
+                    prod_module.nsvca == nsvca
+                    for prod_module in index.iter_modules()
+                ):
+                    messages.append(
+                        f'Module {nsvca} skipped, module already in '
+                        f'"{repo.name}-{repo.arch}" modules.yaml'
+                    )
+                    continue
+                # The module of the database has its final version, and it
+                # exists in Pulp already, so it is added to the repository
+                # as it is.
+                module_pulp_hrefs = await self.pulp_client.get_modules(
+                    **db_module,
+                    fields="pulp_href",
+                    use_next=False,
+                )
+                if not module_pulp_hrefs:
+                    raise ReleaseLogicError(f"Module {nsvca} is not in Pulp")
+                # We assume there's only one module with the same module
+                # nsvca in pulp.
+                modules_by_repo[repo.id].append(
+                    module_pulp_hrefs[0]["pulp_href"],
+                )
+        return modules_by_repo
 
     async def revert_release_plan(
         self,
@@ -463,7 +1184,13 @@ class BaseReleasePlanner(metaclass=ABCMeta):
     async def get_release_for_update(
         self,
         release_id: int,
+        nowait: bool = False,
     ) -> typing.Optional[models.Release]:
+        """
+        Returns the release locked for update, with its attributes read
+        again. With nowait a release locked by a running task raises
+        ReleaseStateError at once instead of waiting for the task.
+        """
         query = (
             select(models.Release)
             .where(models.Release.id == release_id)
@@ -497,11 +1224,54 @@ class BaseReleasePlanner(metaclass=ABCMeta):
                 ),
                 selectinload(models.Release.performance_stats),
             )
-            .with_for_update()
+            .with_for_update(nowait=nowait)
+            .execution_options(populate_existing=True)
         )
-        release_result = await self.db.execute(query)
+        try:
+            release_result = await self.db.execute(query)
+        except DBAPIError as error:
+            if is_lock_not_available(error):
+                raise ReleaseStateError(
+                    "The release is being committed or reverted"
+                ) from error
+            raise
         release = release_result.scalars().first()
         return release
+
+    async def check_builds_release_permission(
+        self,
+        user: models.User,
+        build_ids: typing.List[int],
+    ):
+        builds = (
+            (
+                await self.db.execute(
+                    select(models.Build)
+                    .where(models.Build.id.in_(build_ids))
+                    .options(
+                        selectinload(models.Build.team)
+                        .selectinload(models.Team.roles)
+                        .selectinload(models.UserRole.actions),
+                        selectinload(models.Build.owner)
+                        .selectinload(models.User.roles)
+                        .selectinload(models.UserRole.actions),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        missing = set(build_ids) - {build.id for build in builds}
+        if missing:
+            raise DataNotFoundError(
+                f"Builds {', '.join(map(str, sorted(missing)))} not found"
+            )
+        for build in builds:
+            if not can_perform(build, user, actions.ReleaseBuild.name):
+                raise PermissionDenied(
+                    "User does not have permissions to release build"
+                    f" {build.id}"
+                )
 
     @class_measure_work_time_async("create_new_release")
     async def create_new_release(
@@ -535,31 +1305,7 @@ class BaseReleasePlanner(metaclass=ABCMeta):
             self.db,
             product_id=payload.product_id,
         )
-        builds = (
-            (
-                await self.db.execute(
-                    select(models.Build)
-                    .where(models.Build.id.in_(payload.builds))
-                    .options(
-                        selectinload(models.Build.team)
-                        .selectinload(models.Team.roles)
-                        .selectinload(models.UserRole.actions),
-                        selectinload(models.Build.owner)
-                        .selectinload(models.User.roles)
-                        .selectinload(models.UserRole.actions),
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-
-        for build in builds:
-            if not can_perform(build, user, actions.ReleaseBuild.name):
-                raise PermissionDenied(
-                    "User does not have permissions to release build"
-                    f" {build.id}"
-                )
+        await self.check_builds_release_permission(user, payload.builds)
 
         if not can_perform(product, user, actions.ReleaseToProduct.name):
             raise PermissionDenied(
@@ -598,7 +1344,7 @@ class BaseReleasePlanner(metaclass=ABCMeta):
         logging.info("Updating release %d", release_id)
         user = await user_crud.get_user(self.db, user_id=user_id)
 
-        release = await self.get_release_for_update(release_id)
+        release = await self.get_release_for_update(release_id, nowait=True)
         if not release:
             raise DataNotFoundError(f"Release with ID {release_id} not found")
 
@@ -606,25 +1352,69 @@ class BaseReleasePlanner(metaclass=ABCMeta):
             raise PermissionDenied(
                 "User does not have permissions to update release"
             )
-
-        release.started_at = datetime.datetime.utcnow()
-        build_tasks = getattr(payload, "build_tasks", None)
-        if (payload.builds and payload.builds != release.build_ids) or (
-            build_tasks and build_tasks != release.build_task_ids
+        if release.status in (
+            ReleaseStatus.IN_PROGRESS,
+            ReleaseStatus.COMPLETED,
         ):
-            release.build_ids = payload.builds
+            raise ReleaseStateError(
+                "A release that is in progress or completed cannot be changed"
+            )
+
+        build_tasks = getattr(payload, "build_tasks", None)
+        # the same builds in another order are no change
+        builds_changed = bool(payload.builds) and (
+            sorted(payload.builds) != sorted(release.build_ids or [])
+        )
+        build_tasks_changed = bool(build_tasks) and (
+            sorted(build_tasks) != sorted(release.build_task_ids or [])
+        )
+        if builds_changed or build_tasks_changed:
+            builds = payload.builds or release.build_ids
+            # the release may only get builds the user can release, as when
+            # it is created
+            await self.check_builds_release_permission(user, builds)
+            release.build_ids = builds
             if build_tasks:
-                release.build_task_ids = payload.build_tasks
-            release.plan = await self.get_release_plan(
+                release.build_task_ids = build_tasks
+            elif builds_changed:
+                # tasks of the old builds aren't tasks of the new ones, and
+                # a plan is made only of the packages of the given tasks:
+                # the release gets every task of the new builds
+                release.build_task_ids = list(
+                    (
+                        await self.db.execute(
+                            select(models.BuildTask.id)
+                            .where(models.BuildTask.build_id.in_(builds))
+                            .order_by(models.BuildTask.id)
+                        )
+                    ).scalars().all()
+                )
+            new_plan = await self.get_release_plan(
                 base_platform=release.platform,
-                build_ids=payload.builds,
-                build_tasks=payload.build_tasks,
+                build_ids=builds,
+                build_tasks=release.build_task_ids,
                 product=release.product,
             )
-        elif payload.plan:
+        elif (
+            payload.plan is not None
+            and "packages" in payload.plan.model_fields_set
+        ):
+            # a plan without packages, e.g. {}, leaves the plan as it is,
+            # and what a plan leaves out stays as it was
+            client_plan = payload.plan.model_dump()
+            for key in ("repositories", "modules", "errata"):
+                if (
+                    key not in payload.plan.model_fields_set
+                    and key in (release.plan or {})
+                ):
+                    client_plan[key] = release.plan[key]
             # TODO: Add packages presence check in community repos
-            new_plan = await self.update_release_plan(payload.plan, release)
+            new_plan = await self.update_release_plan(client_plan, release)
+        else:
+            new_plan = None
+        if new_plan is not None:
             release.plan = new_plan
+        release.started_at = datetime.datetime.utcnow()
         release.finished_at = datetime.datetime.utcnow()
         self.db.add(release)
         await self.db.flush()
@@ -637,20 +1427,32 @@ class BaseReleasePlanner(metaclass=ABCMeta):
         self,
         release_id: int,
         user_id: int,
-    ) -> typing.Tuple[models.Release, str]:
+        claim: typing.Optional[str] = None,
+        claim_holder: typing.Optional[dict] = None,
+    ) -> typing.Tuple[models.Release, typing.Optional[str]]:
+        """
+        Returns the release and the commit log, or None in place of the log
+        if the release was left alone because another task owns it.
+        """
         logging.info("Committing release %d", release_id)
 
         user = await user_crud.get_user(self.db, user_id=user_id)
         release = await self.get_release_for_update(release_id)
         if not release:
             raise DataNotFoundError(f"Release with ID {release_id} not found")
+        if not await self.start_task(release, claim, claim_holder):
+            logging.warning(
+                "Release %d is not committed: another task took it over",
+                release_id,
+            )
+            return await self.get_final_release(release_id), None
 
         if not can_perform(release, user, actions.ReleaseToProduct.name):
             raise PermissionDenied(
                 "User does not have permissions to commit the release"
             )
 
-        release.started_at = datetime.datetime.utcnow()
+        self._release_user = user
         builds_released = False
         try:
             release_messages = await self.execute_release_plan(release)
@@ -681,11 +1483,16 @@ class BaseReleasePlanner(metaclass=ABCMeta):
                         err,
                     )
 
-        await self.db.execute(
-            update(models.Build)
-            .where(models.Build.id.in_(release.build_ids))
-            .values(release_id=release.id, released=builds_released)
-        )
+        if not await self.still_owns_release(release, self._claim):
+            return await self.get_final_release(release_id), None
+        if builds_released:
+            # a failed commit leaves the builds alone: another release may
+            # have released them
+            await self.db.execute(
+                update(models.Build)
+                .where(models.Build.id.in_(release.build_ids))
+                .values(release_id=release.id, released=True)
+            )
         # for updating release plan, we should use deepcopy
         release_plan = copy.deepcopy(release.plan)
         release_plan["last_log"] = message
@@ -706,6 +1513,20 @@ class CommunityReleasePlanner(BaseReleasePlanner):
         release: models.Release,
     ):
         await self.remove_packages_from_repositories(release)
+        # the product keeps builds that another release released
+        released_build_ids = set(
+            (
+                await self.db.execute(
+                    select(models.Build.id).where(
+                        models.Build.id.in_(release.build_ids),
+                        models.Build.release_id == release.id,
+                        models.Build.released.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
         await self.db.execute(
             update(models.Build)
             .where(
@@ -720,9 +1541,63 @@ class CommunityReleasePlanner(BaseReleasePlanner):
         release.product.builds = [
             build
             for build in release.product.builds
-            if build.id not in release.build_ids
+            if build.id not in released_build_ids
         ]
         release.status = ReleaseStatus.REVERTED
+
+    @staticmethod
+    def iter_platform_repositories(
+        product: models.Product,
+        platform_name: str,
+    ) -> typing.Iterator[typing.Tuple[str, models.Repository]]:
+        """
+        Yields the pretty names and the product repositories of the platform.
+        """
+        for repo in product.repositories:
+            pretty_name = CommunityReleasePlanner.get_repo_pretty_name(
+                repo.name,
+            )
+            if re.search(
+                rf"{re.escape(platform_name)}(-debug)?$",
+                pretty_name,
+                # We get lowered platform_name and some old repos
+                # contain camel case platform in repo names
+                re.IGNORECASE,
+            ):
+                yield pretty_name, repo
+
+    def get_product_repositories(
+        self,
+        release: models.Release,
+    ) -> typing.Dict[typing.Tuple[str, bool], models.Repository]:
+        return {
+            (repo.arch, bool(repo.debug)): repo
+            for _, repo in self.iter_platform_repositories(
+                release.product,
+                release.platform.name.lower(),
+            )
+            # the type of a product package repository is its arch
+            if repo.type != "sign_key"
+        }
+
+    def get_release_repositories(
+        self,
+        release: models.Release,
+    ) -> typing.Dict[int, models.Repository]:
+        return {
+            repo.id: repo
+            for repo in self.get_product_repositories(release).values()
+        }
+
+    def find_release_repository(
+        self,
+        release: models.Release,
+        repository: dict,
+    ) -> typing.Optional[models.Repository]:
+        # the product has one repository for an arch and the debug flag
+        return self.get_product_repositories(release).get(
+            (repository.get("arch"), bool(repository.get("debug"))),
+        )
 
     @staticmethod
     def get_repo_pretty_name(repo_name: str) -> str:
@@ -743,18 +1618,12 @@ class CommunityReleasePlanner(BaseReleasePlanner):
     ) -> dict:
         result = {}
 
-        for repo in product.repositories:
-            pretty_name = CommunityReleasePlanner.get_repo_pretty_name(
-                repo.name,
+        for pretty_name, repo in (
+            CommunityReleasePlanner.iter_platform_repositories(
+                product,
+                platform_name,
             )
-            if not re.search(
-                rf"{platform_name}(-debug)?$",
-                pretty_name,
-                # We get lowered platform_name and some old repos
-                # contain camel case platform in repo names
-                re.IGNORECASE,
-            ):
-                continue
+        ):
             main_info = {
                 "id": repo.id,
                 "name": pretty_name,
@@ -764,7 +1633,8 @@ class CommunityReleasePlanner(BaseReleasePlanner):
             }
             if include_pulp_href:
                 main_info["pulp_href"] = repo.pulp_href
-            result[(repo.arch, repo.debug)] = main_info
+            # old repositories have debug NULL in the database
+            result[(repo.arch, bool(repo.debug))] = main_info
 
         return result
 
@@ -877,6 +1747,8 @@ class CommunityReleasePlanner(BaseReleasePlanner):
         release: models.Release,
     ) -> typing.List[str]:
         additional_messages = []
+        if not release.build_ids:
+            raise EmptyReleasePlan("Cannot execute a release without builds")
         if not release.plan.get("packages") or not release.plan.get(
             "repositories"
         ):
@@ -885,88 +1757,36 @@ class CommunityReleasePlanner(BaseReleasePlanner):
                 "{packages}, {repositories}".format_map(release.plan)
             )
 
-        repository_modification_mapping = defaultdict(list)
-        db_repos_mapping = self.get_production_repositories_mapping(
-            release.product,
-            include_pulp_href=True,
-            platform_name=release.platform.name.lower(),
-        )
+        plan = copy.deepcopy(release.plan)
+        packages_info = await self.get_release_packages_info(release)
+        self.update_plan_packages(plan, packages_info)
+        release.plan = plan
 
-        for pkg in release.plan.get("packages", []):
+        packages_by_repo = defaultdict(list)
+        for pkg in plan["packages"]:
             package = pkg["package"]
             for repository in pkg["repositories"]:
-                repo_key = (repository["arch"], repository["debug"])
-                db_repo = db_repos_mapping[repo_key]
-                repository_modification_mapping[db_repo["pulp_href"]].append(
-                    package["artifact_href"]
-                )
+                repo = self.get_release_repository(release, repository)
+                packages_by_repo[repo.id].append(package["artifact_href"])
 
-        # TODO: Add support for checking existent packages in repos
-        prod_repo_modules_cache = {}
-        added_modules = defaultdict(list)
-        for module in release.plan.get("modules", []):
-            for repository in module["repositories"]:
-                repo_name = repository["name"]
-                repo_arch = repository["arch"]
-                repo_url = repository.get("url")
-                db_repo = db_repos_mapping[(repo_arch, False)]
-                if not repo_url:
-                    repo_url = db_repo["url"]
-                repo_module_index = prod_repo_modules_cache.get(repo_url)
-                if repo_module_index is None:
-                    template = await self.pulp_client.get_repo_modules_yaml(
-                        repo_url
-                    )
-                    repo_module_index = IndexWrapper()
-                    if template:
-                        repo_module_index = IndexWrapper.from_template(template)
-                    prod_repo_modules_cache[repo_url] = repo_module_index
-                module_info = module["module"]
-                release_module = ModuleWrapper.from_template(
-                    module_info["template"]
-                )
-                release_module_nvsca = release_module.nsvca
-                full_repo_name = f"{repo_name}-{repo_arch}"
-                # for old module releases that have duplicated repos
-                if release_module_nvsca in added_modules[full_repo_name]:
-                    continue
-                module_already_in_repo = any((
-                    prod_module
-                    for prod_module in repo_module_index.iter_modules()
-                    if prod_module.nsvca == release_module_nvsca
-                ))
-                if module_already_in_repo:
-                    additional_messages.append(
-                        f'Module {release_module_nvsca} skipped, '
-                        f'module already in "{full_repo_name}" modules.yaml'
-                    )
-                    continue
+        def get_module_repository(repository: dict) -> models.Repository:
+            # modules go only in non-debug repos
+            return self.get_release_repository(
+                release,
+                {**repository, "debug": False},
+            )
 
-                module_pulp_hrefs = await self.pulp_client.get_modules(
-                    name=module_info["name"],
-                    stream=module_info["stream"],
-                    version=module_info['version'],
-                    context=module_info["context"],
-                    arch=module_info["arch"],
-                    fields="pulp_href",
-                    use_next=False,
-                )
-                # We assume there's only one module with the same module
-                # nsvca in pulp.
-                module_pulp_href = module_pulp_hrefs[0]['pulp_href']
-                repository_modification_mapping[db_repo["pulp_href"]].append(
-                    module_pulp_href
-                )
-                added_modules[full_repo_name].append(release_module_nvsca)
-
-        await asyncio.gather(*(
-            self.pulp_client.modify_repository(href, add=packages)
-            for href, packages in repository_modification_mapping.items()
-        ))
-        await asyncio.gather(*(
-            self.pulp_client.create_rpm_publication(href)
-            for href in repository_modification_mapping.keys()
-        ))
+        modules_by_repo = await self.get_modules_to_add(
+            release,
+            plan,
+            get_module_repository,
+            additional_messages,
+        )
+        await self.add_to_repositories(
+            release,
+            packages_by_repo,
+            modules_by_repo,
+        )
         builds = await self.db.execute(
             select(models.Build).where(
                 models.Build.id.in_(release.build_ids),
@@ -1009,8 +1829,20 @@ class AlmaLinuxReleasePlanner(BaseReleasePlanner):
         self,
         release: models.Release,
     ):
-        pkgs_to_remove, _ = await self.remove_packages_from_repositories(
+        partial_error = None
+        try:
+            removed_hrefs, _ = await self.remove_packages_from_repositories(
+                release,
+            )
+        except PartialRevertError as error:
+            # the errata of what was removed are reset all the same
+            partial_error = error
+            removed_hrefs = error.removed_hrefs
+        # packages the commit took from other production repositories were
+        # released by other releases, their errata stay as they are
+        pkgs_to_remove = await self.get_errata_hrefs_to_reset(
             release,
+            removed_hrefs,
         )
         subquery = (
             select(models.BuildTaskArtifact.id)
@@ -1031,6 +1863,9 @@ class AlmaLinuxReleasePlanner(BaseReleasePlanner):
         )
         for errata_pkg in errata_pkgs.scalars().all():
             errata_pkg.status = ErrataPackageStatus.proposal
+        if partial_error is not None:
+            # the builds stay released while packages of them are left
+            raise partial_error
         await self.db.execute(
             update(models.Build)
             .where(
@@ -1043,6 +1878,39 @@ class AlmaLinuxReleasePlanner(BaseReleasePlanner):
             )
         )
         release.status = ReleaseStatus.REVERTED
+
+    @staticmethod
+    def get_platform_repositories(
+        release: models.Release,
+    ) -> typing.Dict[typing.Tuple[str, str], models.Repository]:
+        return {
+            (repo.name, repo.arch): repo
+            for repo in release.platform.repos
+            if repo.production
+        }
+
+    def get_release_repositories(
+        self,
+        release: models.Release,
+    ) -> typing.Dict[int, models.Repository]:
+        return {
+            repo.id: repo
+            for repo in self.get_platform_repositories(release).values()
+        }
+
+    def find_release_repository(
+        self,
+        release: models.Release,
+        repository: dict,
+    ) -> typing.Optional[models.Repository]:
+        # by name and arch: the plan ID of a repository isn't trusted
+        return self.get_platform_repositories(release).get(
+            (repository.get("name"), repository.get("arch")),
+        )
+
+    @property
+    def release_user_is_superuser(self) -> bool:
+        return bool(getattr(self._release_user, "is_superuser", False))
 
     @class_measure_work_time_async("packages_presence_check")
     async def check_packages_presence_in_prod_repositories(
@@ -1726,9 +2594,9 @@ class AlmaLinuxReleasePlanner(BaseReleasePlanner):
         release: models.Release,
     ) -> typing.List[str]:
         additional_messages = []
-        authenticate_tasks = []
-        packages_mapping = {}
-        packages_to_repo_layout = {}
+        if not release.build_ids:
+            # nothing would be checked for a signature below
+            raise EmptyReleasePlan("Cannot execute a release without builds")
         if not release.plan.get("packages") or (
             not release.plan.get("repositories")
         ):
@@ -1748,39 +2616,52 @@ class AlmaLinuxReleasePlanner(BaseReleasePlanner):
                 msg = f"Cannot execute plan with wrong singing of {build_id}"
                 raise SignError(msg)
 
-        # check packages presence in prod repos
         self.base_platform = release.platform
-        for pkg_dict in release.plan["packages"]:
-            package = pkg_dict["package"]
-            if self.codenotary_enabled:
-                authenticate_tasks.append(
-                    self.authenticate_package(package["sha256"])
-                )
+        plan = copy.deepcopy(release.plan)
+        packages_info = await self.get_release_packages_info(release)
+        self.update_plan_packages(plan, packages_info)
+        # check packages presence in prod repos
         (
             pkgs_from_repos,
             pkgs_in_repos,
         ) = await self.check_packages_presence_in_prod_repositories(
-            release.plan["packages"],
+            plan["packages"],
         )
-        release.plan["packages_from_repos"] = pkgs_from_repos
-        release.plan["packages_in_repos"] = pkgs_in_repos
-        if self.codenotary_enabled:
-            packages_mapping = dict(await asyncio.gather(*authenticate_tasks))
+        plan["packages_from_repos"] = pkgs_from_repos
+        plan["packages_in_repos"] = pkgs_in_repos
+        release.plan = plan
 
-        for package_dict in release.plan["packages"]:
+        packages_mapping = {}
+        if self.codenotary_enabled:
+            packages_mapping = dict(
+                await asyncio.gather(*(
+                    self.authenticate_package(pkg_dict["package"]["sha256"])
+                    for pkg_dict in plan["packages"]
+                ))
+            )
+
+        packages_by_repo = defaultdict(list)
+        # repositories that hold packages of the plan already
+        present_repo_ids = set()
+        for package_dict in plan["packages"]:
             package = package_dict["package"]
             pkg_full_name = package["full_name"]
             force_flag = package.get("force", False)
-            force_not_notarized = package.get("force_not_notarized", False)
             if (
                 self.codenotary_enabled
                 and not packages_mapping[package["sha256"]]
-                and not force_not_notarized
             ):
-                raise ReleaseLogicError(
-                    f"Cannot release {pkg_full_name}, "
-                    "package is not authenticated by CAS"
-                )
+                if not package.get("force_not_notarized", False):
+                    raise ReleaseLogicError(
+                        f"Cannot release {pkg_full_name}, "
+                        "package is not authenticated by CAS"
+                    )
+                if not self.release_user_is_superuser:
+                    raise ReleaseLogicError(
+                        f"Cannot release {pkg_full_name}, package is not "
+                        "authenticated by CAS and only a superuser can "
+                        "release a package that isn't notarized"
+                    )
             existing_repo_ids = pkgs_in_repos.get(pkg_full_name, ())
             package_href = package["href_from_repo"]
             # if force release is enabled for package,
@@ -1788,135 +2669,38 @@ class AlmaLinuxReleasePlanner(BaseReleasePlanner):
             if force_flag or package_href is None:
                 package_href = package["artifact_href"]
             for repository in package_dict["repositories"]:
-                repo_id = repository["id"]
-                repo_name = repository["name"]
-                repo_arch = repository["arch"]
-                if repo_id in existing_repo_ids and not force_flag:
+                repo = self.get_release_repository(release, repository)
+                if repo.id in existing_repo_ids and not force_flag:
                     if package["href_from_repo"] is not None:
+                        present_repo_ids.add(repo.id)
                         continue
-                    full_repo_name = f"{repo_name}-{repo_arch}"
                     raise ReleaseLogicError(
-                        f"Cannot release {pkg_full_name} in {full_repo_name}, "
-                        "package already in repo and force release is disabled"
+                        f"Cannot release {pkg_full_name} in "
+                        f"{repo.name}-{repo.arch}, package already in repo "
+                        "and force release is disabled"
                     )
-                if repo_name not in packages_to_repo_layout:
-                    packages_to_repo_layout[repo_name] = {}
-                if repo_arch not in packages_to_repo_layout[repo_name]:
-                    packages_to_repo_layout[repo_name][repo_arch] = []
-                packages_to_repo_layout[repo_name][repo_arch].append(
-                    package_href
-                )
+                packages_by_repo[repo.id].append(package_href)
 
-        prod_repo_modules_cache = {}
-        added_modules = defaultdict(list)
-        for module in release.plan.get("modules", []):
-            for repository in module["repositories"]:
-                repo_name = repository["name"]
-                repo_arch = repository["arch"]
-                repo_url = repository.get("url")
-                if repo_url is None:
-                    repo_url = next(
-                        repo.url
-                        for repo in self.base_platform.repos
-                        if repo.name == repo_name
-                        and repo.arch == repo_arch
-                        and repo.debug is False
-                    )
-                repo_module_index = prod_repo_modules_cache.get(repo_url)
-                if repo_module_index is None:
-                    template = await self.pulp_client.get_repo_modules_yaml(
-                        repo_url
-                    )
-                    repo_module_index = IndexWrapper()
-                    if template:
-                        repo_module_index = IndexWrapper.from_template(template)
-                    prod_repo_modules_cache[repo_url] = repo_module_index
-                if repo_name not in packages_to_repo_layout:
-                    packages_to_repo_layout[repo_name] = {}
-                if repo_arch not in packages_to_repo_layout[repo_name]:
-                    packages_to_repo_layout[repo_name][repo_arch] = []
-                module_info = module["module"]
-                release_module = ModuleWrapper.from_template(
-                    module_info["template"]
+        def get_module_repository(repository: dict) -> models.Repository:
+            repo = self.get_release_repository(release, repository)
+            if repo.debug:
+                raise MissingRepository(
+                    f"Modules cannot be released to {repo.name}"
                 )
-                release_module_nvsca = release_module.nsvca
-                full_repo_name = f"{repo_name}-{repo_arch}"
-                # for old module releases that have duplicated repos
-                if release_module_nvsca in added_modules[full_repo_name]:
-                    continue
-                module_already_in_repo = any((
-                    prod_module
-                    for prod_module in repo_module_index.iter_modules()
-                    if prod_module.nsvca == release_module_nvsca
-                ))
-                if module_already_in_repo:
-                    additional_messages.append(
-                        f'Module {release_module_nvsca} skipped, '
-                        f'module already in "{full_repo_name}" modules.yaml'
-                    )
-                    continue
+            return repo
 
-                logging.info("module_info: %s", str(module_info))
-                logging.info("release_module: %s", str(release_module))
-
-                # I think that here we were having the "right behavior
-                # by accident" after pulp migration.
-                # Modules in release_plan might be getting a wrong final
-                # module version. Not fake module one, but wrong due to
-                # precision loss during their transit between back and front,
-                # see: https://github.com/AlmaLinux/albs-web-server/commit/8ffea9a3ab41d93011e01f8464e1b767b1461bb4
-                # Given that the module (with the right final version) already
-                # exists in Pulp, all we need to do is to add such module to
-                # the release repo at the end. This is, there's no need to
-                # create a new module.
-                module_pulp_hrefs = await self.pulp_client.get_modules(
-                    name=module_info["name"],
-                    stream=module_info["stream"],
-                    version=module_info['version'],
-                    context=module_info["context"],
-                    arch=module_info["arch"],
-                    fields="pulp_href",
-                    use_next=False,
-                )
-                # We assume there's only one module with the same module
-                # nsvca in pulp.
-                module_pulp_href = module_pulp_hrefs[0]['pulp_href']
-
-                packages_to_repo_layout[repo_name][repo_arch].append(
-                    module_pulp_href
-                )
-                added_modules[full_repo_name].append(release_module_nvsca)
-
-        modify_tasks = []
-        publication_tasks = []
-        for repository_name, arches in packages_to_repo_layout.items():
-            for arch, packages in arches.items():
-                # TODO: we already have all repos in self.base_platform.repos,
-                #   we can store them in dict
-                #   for example: (repo_name, arch): repo
-                repo_q = select(models.Repository).where(
-                    models.Repository.name == repository_name,
-                    models.Repository.arch == arch,
-                )
-                repo_result = await self.db.execute(repo_q)
-                repo: models.Repository = repo_result.scalars().first()
-                if not repo:
-                    raise MissingRepository(
-                        f"Repository with name {repository_name} is missing "
-                        "or doesn't have pulp_href field"
-                    )
-                modify_tasks.append(
-                    self.pulp_client.modify_repository(
-                        repo.pulp_href,
-                        add=packages,
-                    )
-                )
-                # after modify repo we need to publish repo content
-                publication_tasks.append(
-                    self.pulp_client.create_rpm_publication(repo.pulp_href)
-                )
-        await asyncio.gather(*modify_tasks)
-        await asyncio.gather(*publication_tasks)
+        modules_by_repo = await self.get_modules_to_add(
+            release,
+            plan,
+            get_module_repository,
+            additional_messages,
+        )
+        await self.add_to_repositories(
+            release,
+            packages_by_repo,
+            modules_by_repo,
+            present_repo_ids,
+        )
         return additional_messages
 
     @staticmethod
@@ -2298,8 +3082,17 @@ class AlmaLinuxReleasePlanner(BaseReleasePlanner):
         self,
         release_id: int,
         user_id: int,
-    ) -> typing.Tuple[models.Release, str]:
-        release, message = await super().commit_release(release_id, user_id)
+        claim: typing.Optional[str] = None,
+        claim_holder: typing.Optional[dict] = None,
+    ) -> typing.Tuple[models.Release, typing.Optional[str]]:
+        release, message = await super().commit_release(
+            release_id,
+            user_id,
+            claim,
+            claim_holder,
+        )
+        if message is None:
+            return release, message
         errata_messages = await self.process_release_errata(release)
         if errata_messages:
             message += "\nERRATA:\n" + "\n".join(errata_messages)
