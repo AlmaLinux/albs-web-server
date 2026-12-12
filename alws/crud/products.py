@@ -26,7 +26,11 @@ from alws.perms import actions
 from alws.perms.authorization import can_perform
 from alws.schemas.product_schema import ProductCreate, Platform
 from alws.schemas.team_schema import TeamCreate
-from alws.utils.copr import create_product_repo, create_product_sign_key_repo
+from alws.utils.copr import (
+    create_product_repo,
+    create_product_sign_key_repo,
+    get_product_repo_name,
+)
 from alws.utils.pulp_client import PulpClient
 
 __all__ = [
@@ -41,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 
 async def add_repos_to_product(
+    db: AsyncSession,
     pulp_client: PulpClient,
     product: models.Product,
     owner: models.User,
@@ -57,6 +62,43 @@ async def add_repos_to_product(
     )
     product_id = None if legacy_names else product.id
     product_repo_hrefs = {repo.pulp_href for repo in product_repos}
+    taken_repo_names = set()
+    if product_id is not None:
+        # Pulp repositories with these names left over from a failed
+        # attempt are used again, unless the names are taken by
+        # repositories of others, see create_product_repo()
+        repo_names = [
+            get_product_repo_name(
+                product.name,
+                owner.username,
+                platform.name.lower(),
+                arch,
+                is_debug,
+                product_id=product_id,
+            )
+            for platform in platforms
+            for arch, is_debug in (
+                *(
+                    (arch, is_debug)
+                    for arch in platform.arch_list
+                    for is_debug in (True, False)
+                ),
+                ('src', False),
+            )
+        ]
+        own_repo_ids = [repo.id for repo in product_repos if repo.id]
+        taken_repo_names = set(
+            (
+                await db.execute(
+                    select(models.Repository.name).where(
+                        models.Repository.name.in_(repo_names),
+                        models.Repository.id.not_in(own_repo_ids),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
 
     for platform in platforms:
         platform_name = platform.name.lower()
@@ -70,6 +112,7 @@ async def add_repos_to_product(
                 is_debug,
                 product_id=product_id,
                 product_repo_hrefs=product_repo_hrefs,
+                taken_repo_names=taken_repo_names,
             )
             for arch in platform.arch_list
             for is_debug in (True, False)
@@ -84,6 +127,7 @@ async def add_repos_to_product(
                 False,
                 product_id=product_id,
                 product_repo_hrefs=product_repo_hrefs,
+                taken_repo_names=taken_repo_names,
             )
         )
     task_results = await asyncio.gather(*repo_tasks)
@@ -162,6 +206,7 @@ async def create_product(
     db.add(product)
     await db.flush()
     repos = await add_repos_to_product(
+        db=db,
         pulp_client=pulp_client,
         product=product,
         owner=owner,
@@ -500,6 +545,7 @@ async def add_platform_to_product(
     )
     db_product.platforms.extend(db_platforms)
     repos = await add_repos_to_product(
+        db=session,
         pulp_client=pulp_client,
         owner=db_product.owner,
         product=db_product,

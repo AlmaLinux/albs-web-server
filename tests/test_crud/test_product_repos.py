@@ -141,7 +141,10 @@ async def test_existing_repo_of_other_product_is_not_used(pulp_repos: dict):
     assert repo_href == pulp_repos[repo_name]
 
 
-async def test_existing_product_keeps_repo_names(pulp_repos: dict):
+async def test_existing_product_keeps_repo_names(
+    async_session: AsyncSession,
+    pulp_repos: dict,
+):
     legacy_name = get_product_repo_name(
         "tools", "alice-dev", "almalinux-8", "x86_64", False
     )
@@ -153,6 +156,7 @@ async def test_existing_product_keeps_repo_names(pulp_repos: dict):
     platform = SimpleNamespace(name="AlmaLinux-9", arch_list=["x86_64"])
 
     repos = await add_repos_to_product(
+        db=async_session,
         pulp_client=PulpClient("http://pulp", "user", "password"),
         product=product,
         owner=owner,
@@ -165,3 +169,67 @@ async def test_existing_product_keeps_repo_names(pulp_repos: dict):
         "alice-dev-tools-almalinux-9-x86_64-debug-dr",
         "alice-dev-tools-almalinux-9-x86_64-dr",
     ]
+
+
+async def add_new_platform_repos(async_session: AsyncSession):
+    """Adds a platform to a product whose repositories have its ID."""
+    product = SimpleNamespace(id=987654, name="tools")
+    own_repo = models.Repository(
+        name=get_product_repo_name(
+            "tools", "alice", "almalinux-8", "x86_64", False, product_id=987654
+        ),
+        type="x86_64",
+        pulp_href=get_repo_href(),
+    )
+    return await add_repos_to_product(
+        db=async_session,
+        pulp_client=PulpClient("http://pulp", "user", "password"),
+        product=product,
+        owner=SimpleNamespace(username="alice"),
+        platforms=[SimpleNamespace(name="AlmaLinux-9", arch_list=["x86_64"])],
+        product_repos=[own_repo],
+    )
+
+
+async def test_repo_left_over_by_failed_attempt_is_used(
+    async_session: AsyncSession,
+    pulp_repos: dict,
+):
+    # a failed attempt to add the platform created the repository in Pulp,
+    # but not in the database
+    left_over_name = get_product_repo_name(
+        "tools", "alice", "almalinux-9", "x86_64", False, product_id=987654
+    )
+    pulp_repos[left_over_name] = get_repo_href()
+
+    repos = await add_new_platform_repos(async_session)
+
+    by_name = {repo.name: repo for repo in repos}
+    assert by_name[left_over_name].pulp_href == pulp_repos[left_over_name]
+    assert by_name[left_over_name].url.endswith(f"/{left_over_name}-distro/")
+    assert len(repos) == 3
+
+
+async def test_legacy_repo_of_other_product_with_id_prefix_is_not_used(
+    async_session: AsyncSession,
+    pulp_repos: dict,
+):
+    # the legacy name of product "tools" of owner "987654-alice" is
+    # the same as a name of product 987654 of owner "alice"
+    name = get_product_repo_name(
+        "tools", "987654-alice", "almalinux-9", "x86_64", False
+    )
+    pulp_repos[name] = get_repo_href()
+    async_session.add(
+        models.Repository(
+            name=name,
+            arch="x86_64",
+            url=f"http://pulp/content/copr/{name}/",
+            type="x86_64",
+            pulp_href=pulp_repos[name],
+        )
+    )
+    await async_session.flush()
+
+    with pytest.raises(ProductError):
+        await add_new_platform_repos(async_session)

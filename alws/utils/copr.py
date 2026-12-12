@@ -120,11 +120,18 @@ async def create_product_repo(
     is_debug: bool,
     product_id: typing.Optional[int] = None,
     product_repo_hrefs: typing.Collection[str] = (),
+    taken_repo_names: typing.Collection[str] = (),
 ) -> typing.Tuple[str, str, str, str, str, bool]:
     """
     Creates a product repository in Pulp. A repository with the same name
-    that already exists in Pulp is used only if it is one of the product's
-    own repositories, given by their Pulp hrefs.
+    that already exists in Pulp is used if it is one of the product's own
+    repositories, given by their Pulp hrefs. A repository whose name
+    starts with the product ID is used as well, unless the name is in
+    taken_repo_names, the names of repositories of others: such a name
+    belongs to the product only, so the repository is left over from an
+    earlier attempt to create it that failed. A legacy name of another
+    product can look like it, e.g. of owner "42-alice", which is why
+    the names of others are checked.
     """
     repo_name = get_product_repo_name(
         product_name,
@@ -140,7 +147,10 @@ async def create_product_repo(
     pulp_repo = await pulp_client.get_rpm_repository(repo_name)
     if pulp_repo:
         repo_href = pulp_repo['pulp_href']
-        if repo_href not in product_repo_hrefs:
+        is_left_over = (
+            product_id is not None and repo_name not in taken_repo_names
+        )
+        if repo_href not in product_repo_hrefs and not is_left_over:
             raise ProductError(
                 f'Repository {repo_name} already exists and does not '
                 f'belong to product {product_name}'
