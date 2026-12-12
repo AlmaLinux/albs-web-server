@@ -3,6 +3,7 @@ import datetime
 import uuid
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import models
@@ -38,6 +39,31 @@ class TestErrataEndpoints(BaseAsyncTestCase):
         )
         message = f"Cannot create record:\n{response.text}"
         assert response.status_code == self.status_codes.HTTP_200_OK, message
+
+    @pytest.mark.parametrize(
+        "endpoint", ["/api/v1/errata/", "/api/v1/errata/new/"]
+    )
+    @pytest.mark.parametrize(
+        "errata_id",
+        [
+            "../../ALSA-2022:0123",
+            "ALSA-2022:0123/x",
+            "",
+            pytest.param("ALSA-2022:" + "1" * 300, id="too_long"),
+        ],
+    )
+    async def test_record_create_rejects_invalid_id(
+        self,
+        errata_create_payload,
+        endpoint: str,
+        errata_id: str,
+    ):
+        payload = {**errata_create_payload, "id": errata_id}
+        response = await self.make_request("post", endpoint, json=payload)
+        assert (
+            response.status_code
+            == self.status_codes.HTTP_422_UNPROCESSABLE_ENTITY
+        ), response.text
 
     async def test_get_updateinfo_xml(
         self,
@@ -121,6 +147,37 @@ class TestErrataEndpoints(BaseAsyncTestCase):
             ref["ref_id"] for ref in response.json()["references"]
         ]
         assert sorted(ref_ids_again) == sorted(ref_ids), ref_ids_again
+
+    async def test_record_create_keeps_copyright_text(
+        self,
+        async_session: AsyncSession,
+        base_platform: models.Platform,
+        errata_create_payload,
+    ):
+        original_copyright = base_platform.copyright
+        base_platform.copyright = (
+            "Copyright {{ year }} {{ ''.__class__.__mro__ }}"
+        )
+        await async_session.commit()
+        payload = copy.deepcopy(errata_create_payload)
+        payload["id"] = "ALSA-2022:9998"
+        try:
+            await create_errata_record(payload)
+            async_session.expire_all()
+            rights = (
+                await async_session.execute(
+                    select(models.NewErrataRecord.rights).where(
+                        models.NewErrataRecord.id == payload["id"],
+                        models.NewErrataRecord.platform_id
+                        == payload["platform_id"],
+                    )
+                )
+            ).scalar_one()
+        finally:
+            base_platform.copyright = original_copyright
+            await async_session.commit()
+        year = datetime.datetime.utcnow().year
+        assert rights == f"Copyright {year} {{{{ ''.__class__.__mro__ }}}}"
 
     async def test_update_references_unknown_record(
         self,

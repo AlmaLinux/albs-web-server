@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import hashlib
+import html
 import json
 import logging
 import os
@@ -42,6 +43,7 @@ from alws.utils.errata import (
     extract_errata_metadata_modern,
     find_metadata,
     generate_errata_page,
+    is_valid_erratum_id,
     iter_updateinfo,
     merge_errata_records,
     merge_errata_records_modern,
@@ -508,7 +510,17 @@ class PackagesExporter(BasePulpExporter):
         dist_name = platform.replace('-', ' ')
         dist_version = platform.split('-')[-1]
 
-        errata_data = modern_cache['data']
+        # An erratum with an invalid id has no HTML page to link to, the
+        # same as it has no OSV data, so it is left out of the feed
+        errata_data = []
+        for erratum in modern_cache['data']:
+            if not is_valid_erratum_id(erratum.get('id')):
+                self.logger.warning(
+                    "Skipping the RSS entry of erratum %r: invalid id",
+                    erratum.get('id'),
+                )
+                continue
+            errata_data.append(erratum)
         sorted_errata_data = sorted(
             errata_data,
             key=lambda k: k['updated_date'],
@@ -529,7 +541,10 @@ class PackagesExporter(BasePulpExporter):
                 erratum['updated_date'],
                 timezone.utc,
             )
-            content = f"<pre>{erratum['description']}</pre>"
+            # The content is HTML: the description is text. Escaping it
+            # also escapes the ">" of any "]]>" in it, which would end the
+            # CDATA section the content is put in
+            content = f"<pre>{html.escape(erratum['description'] or '')}</pre>"
 
             entry = feed.add_entry()
             entry.title(title)
@@ -983,7 +998,15 @@ def generate_errata_pages(
         # from the same records after the pages: keep the order the same
         # whether the page is written or reused
         record["pkglist"]["packages"].sort(key=lambda x: x["arch"])
-        page_path = os.path.join(html_path, errata_page_file_name(record))
+        try:
+            page_name = errata_page_file_name(record)
+        except ValueError:
+            exporter.logger.warning(
+                "Skipping the HTML page of erratum %r: invalid id",
+                record.get("updateinfo_id"),
+            )
+            continue
+        page_path = os.path.join(html_path, page_name)
         fingerprint = page_cache.fingerprint(record)
         if not page_cache.is_current(page_path, fingerprint):
             generate_errata_page(record, html_path)

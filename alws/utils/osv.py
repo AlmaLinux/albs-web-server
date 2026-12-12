@@ -1,8 +1,11 @@
+import logging
 import tempfile
 import typing
 
 import createrepo_c as cr
 from errata2osv import errata_to_osv
+
+from alws.utils.errata import is_valid_erratum_id
 
 
 def generate_updaterecord(
@@ -83,6 +86,13 @@ def export_errata_to_osv(
     with tempfile.NamedTemporaryFile(suffix="updateinfo.xml") as fd:
         updateinfo = cr.UpdateInfo()
         for record in errata_records:
+            # The OSV file of an erratum is named after its id
+            if not is_valid_erratum_id(record.get("updateinfo_id")):
+                logging.warning(
+                    "Skipping the OSV data of erratum %r: invalid id",
+                    record.get("updateinfo_id"),
+                )
+                continue
             updateinfo.append(generate_updaterecord(record))
         fd.write(updateinfo.xml_dump().encode())
         fd.flush()

@@ -21,7 +21,6 @@ from typing import (
 
 import aioredis
 import createrepo_c as cr
-import jinja2
 import rpm
 from fastapi_sqla import open_async_session, open_session
 from sqlalchemy import and_, delete, or_, select, update
@@ -57,6 +56,7 @@ from alws.utils.errata import (
     get_nevra,
     get_oval_title,
     get_verbose_errata_title,
+    render_copyright,
 )
 from alws.utils.github_integration_helper import (
     close_issues,
@@ -1267,9 +1267,7 @@ async def create_new_errata_record(errata: typing.Dict):
             status=errata.status,
             version=errata.version,
             severity=errata.severity,
-            rights=jinja2.Template(platform.copyright).render(
-                year=datetime.datetime.utcnow().year
-            ),
+            rights=render_copyright(platform.copyright),
             # All values set to None below will be set upon errata release
             definition_id=None,
             definition_version=errata.definition_version,
@@ -1382,9 +1380,7 @@ async def create_errata_record(errata: typing.Dict):
             status=errata.status,
             version=errata.version,
             severity=errata.severity,
-            rights=jinja2.Template(platform.copyright).render(
-                year=datetime.datetime.utcnow().year
-            ),
+            rights=render_copyright(platform.copyright),
             definition_id=errata.definition_id,
             definition_version=errata.definition_version,
             definition_class=errata.definition_class,
