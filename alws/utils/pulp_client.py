@@ -205,8 +205,12 @@ class PulpClient:
         return await self.wait_for_task(task["task"])
 
     async def get_rpm_distro(self, name: str) -> typing.Union[dict, None]:
+        """
+        Returns the RPM distribution with exactly the given name; the
+        distribution of a repository is named '{repository name}-distro'.
+        """
         endpoint = "pulp/api/v3/distributions/rpm/rpm/"
-        params = {"name__contains": name}
+        params = {"name": name}
         response = await self.request("GET", endpoint, params=params)
         if response["count"] == 0:
             return None

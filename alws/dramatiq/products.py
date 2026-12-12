@@ -177,13 +177,15 @@ async def set_platform_for_products_repos(
     }
     # name of a product's repo:
     # some-username-some-product-some-platform-x86_64-debug-dr
+    # or, for repositories created with the product ID in the name:
+    # 42-some-username-some-product-some-platform-x86_64-debug-dr
     repos_per_platform = {
-        (
-            f"{product.owner.username}-{product.name}-{platform.name.lower()}"
-            f"-{repo.arch}-{repo_debug_dict[repo.debug]}"
-        ): platform
+        f"{prefix}{product.owner.username}-{product.name}"
+        f"-{platform.name.lower()}"
+        f"-{repo.arch}-{repo_debug_dict[repo.debug]}": platform
         for repo in product.repositories
         for platform in product.platforms
+        for prefix in ("", f"{product.id}-")
         if repo.type != 'sign_key'
     }
     # we do nothing if all repos have platform

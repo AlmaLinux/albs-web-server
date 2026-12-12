@@ -10,6 +10,17 @@ from alws.utils.pulp_utils import (
 __all__ = ["get_rpm_packages_info"]
 
 
+def _get_package_sha256(package: RpmPackage) -> typing.Optional[str]:
+    """
+    Returns the sha256 checksum of the package file, or None if Pulp has
+    no file for the package any more.
+    """
+    for content_artifact in package.content.core_contentartifact:
+        if content_artifact.artifact is not None:
+            return content_artifact.artifact.sha256
+    return None
+
+
 def get_rpm_packages_info(
     artifacts: typing.List[BuildTaskArtifact],
 ) -> typing.Dict[str, typing.Dict[str, typing.Any]]:
@@ -34,7 +45,7 @@ def get_rpm_packages_info(
             "release": pkg.release,
             "arch": pkg.arch,
             "rpm_sourcerpm": pkg.rpm_sourcerpm,
-            "sha256": pkg.sha256,
+            "sha256": _get_package_sha256(pkg),
         }
         for _, pkg in pulp_packages.items()
     }

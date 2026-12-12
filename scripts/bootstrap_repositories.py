@@ -100,14 +100,18 @@ async def get_repository(
             else:
                 repo = await pulp_client.get_rpm_repository(repo_name)
                 if repo:
-                    distro = await pulp_client.get_rpm_distro(repo_name)
-                    if not distro:
-                        distro = await pulp_client.create_rpm_distro(
+                    distro = await pulp_client.get_rpm_distro(
+                        f"{repo_name}-distro"
+                    )
+                    if distro:
+                        repo_url = distro["base_url"]
+                    else:
+                        # returns the base URL of the new distribution
+                        repo_url = await pulp_client.create_rpm_distro(
                             repo_name,
                             repo["pulp_href"],
                             base_path_start="prod",
                         )
-                    repo_url = distro["base_url"]
                     repo_href = repo["pulp_href"]
                 else:
                     layout = settings.pulp_production_repo_layout
@@ -255,7 +259,7 @@ async def populate_repo_cache(
         repo = await pulp_client.get_rpm_repository(repo_name)
         if not repo:
             return
-        distro = await pulp_client.get_rpm_distro(repo_name)
+        distro = await pulp_client.get_rpm_distro(f"{repo_name}-distro")
         if distro:
             REPO_CACHE[repo_name] = (distro["base_url"], repo["pulp_href"])
 
