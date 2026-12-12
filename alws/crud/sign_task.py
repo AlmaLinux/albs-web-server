@@ -26,7 +26,10 @@ from alws.errors import (
 )
 from alws.perms import actions
 from alws.perms.authorization import can_perform
-from alws.perms.dependencies import has_system_action
+from alws.perms.dependencies import (
+    has_required_service_token,
+    has_system_action,
+)
 from alws.pulp_models import RpmPackage
 from alws.schemas import sign_schema
 from alws.utils.copr import create_product_sign_key_repo
@@ -217,8 +220,13 @@ async def can_use_key_for_sync_sign(
     """
     Tells if the user can have arbitrary content signed with the key:
     either it's a service account, or the user may use the key itself.
+    A service account may use any key only with a token the node endpoints
+    accept: once settings.service_token_required is on, a token with an
+    ID, see alws.perms.dependencies.require_service().
     """
-    if await has_system_action(db, user, actions.ActAsService):
+    if await has_system_action(
+        db, user, actions.ActAsService
+    ) and has_required_service_token(user):
         return True
     sign_key = (
         (

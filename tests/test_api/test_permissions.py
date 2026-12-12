@@ -12,6 +12,7 @@ from sqlalchemy.orm import selectinload
 from alws import models
 from alws.config import settings
 from alws.crud import user as user_crud
+from alws.crud.sign_task import can_use_key_for_sync_sign
 from alws.crud.teams import create_team, get_team_role_name
 from alws.perms.dependencies import is_service_websocket
 from alws.perms.enforcement import RequestPathMiddleware, deny
@@ -137,6 +138,46 @@ class TestSystemPermissions(BaseAsyncTestCase):
         assert (
             response.status_code == self.status_codes.HTTP_403_FORBIDDEN
         ), response.text
+
+    async def test_sync_sign_needs_service_token_when_required(
+        self,
+        monkeypatch,
+        async_session: AsyncSession,
+        base_product: models.Product,
+    ):
+        # A service account may have content signed with any key, but
+        # once tokens with an ID are required, not with one without
+        team = (
+            (
+                await async_session.execute(
+                    select(models.Team).where(
+                        models.Team.id == base_product.team_id
+                    )
+                )
+            )
+            .scalars()
+            .one()
+        )
+        role_name = get_team_role_name(team.name, Service.name)
+        await set_user_role(async_session, role_name, grant=True)
+        keyid = '0123456789ABCDEF'
+        try:
+            user = await async_session.get(models.User, CUSTOM_USER_ID)
+            assert await can_use_key_for_sync_sign(async_session, user, keyid)
+            monkeypatch.setattr(settings, 'service_token_required', True)
+            assert not await can_use_key_for_sync_sign(
+                async_session, user, keyid
+            )
+            response = await self.make_request(
+                'post',
+                '/api/v1/sign-tasks/sync_sign_task/',
+                json={'content': 'test', 'pgp_keyid': keyid},
+            )
+            assert (
+                response.status_code == self.status_codes.HTTP_403_FORBIDDEN
+            ), response.text
+        finally:
+            await set_user_role(async_session, role_name, grant=False)
 
     async def test_foreign_build_is_protected(
         self,
