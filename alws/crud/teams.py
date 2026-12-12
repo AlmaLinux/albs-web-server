@@ -31,9 +31,16 @@ __all__ = [
 ]
 
 
-from alws.perms.authorization import can_perform
+from alws.crud.actions import ensure_all_actions_exist
+from alws.crud.user import get_user
 from alws.errors import (
     PermissionDenied,
+)
+from alws.models import (
+    Team,
+    User,
+    UserAction,
+    UserRole,
 )
 from alws.perms import actions
 from alws.perms.actions import (
@@ -45,14 +52,7 @@ from alws.perms.actions import (
     RemoveFromTeam,
     UpdateTeam,
 )
-from alws.models import (
-    Team,
-    User,
-    UserAction,
-    UserRole,
-)
-from alws.crud.actions import ensure_all_actions_exist
-from alws.crud.user import get_user
+from alws.perms.authorization import can_perform
 
 
 def get_team_role_name(team_name: str, role_name: str):

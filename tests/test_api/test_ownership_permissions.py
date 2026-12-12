@@ -9,12 +9,12 @@ from sqlalchemy.orm import selectinload
 from alws import models
 from alws.app import app
 from alws.auth import AuthRoutes
+from alws.auth.backend import CookieBackend
 from alws.auth.transport import (
     CSRF_HEADER,
     CSRF_HEADER_VALUE,
     SESSION_COOKIE_NAME,
 )
-from alws.auth.backend import CookieBackend
 from alws.constants import ReleaseStatus
 from alws.crud.teams import create_team, get_team_role_name
 from alws.perms.roles import Manager, Observer, ProductMaintainer

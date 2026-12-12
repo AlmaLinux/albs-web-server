@@ -25,7 +25,7 @@ from alws.models import Build, Product, Repository, Team, UserRole
 from alws.perms import actions
 from alws.perms.authorization import can_perform
 from alws.perms.enforcement import deny
-from alws.schemas.product_schema import ProductCreate, Platform
+from alws.schemas.product_schema import Platform, ProductCreate
 from alws.schemas.team_schema import TeamCreate
 from alws.utils.copr import create_product_repo, create_product_sign_key_repo
 from alws.utils.pulp_client import PulpClient
