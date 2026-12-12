@@ -497,6 +497,10 @@ class TestGetAvailableSignTask:
 
 
 def _signed_packages(artifacts, fingerprint):
+    """
+    Packages reported as signed, with checksums of their own, which are
+    neither the ones handed out nor the ones recorded in the meta.
+    """
     return [
         {
             "id": artifact.id,
@@ -505,7 +509,7 @@ def _signed_packages(artifacts, fingerprint):
             "type": "rpm",
             "href": f"/pulp/api/v3/artifacts/{artifact.id}/",
             "fingerprint": fingerprint,
-            "sha256": artifact.meta["sha256"],
+            "sha256": "5" * 32 + f"{artifact.id:032x}",
         }
         for artifact in artifacts
     ]
@@ -773,6 +777,100 @@ class TestCompleteSignTask:
         )
         assert packages[1]["name"] in sign_task.error_message
         pulp_client.create_rpm_package.assert_not_awaited()
+        pulp_client.modify_repository.assert_not_awaited()
+
+    @pytest.mark.parametrize("meta_key", ["built_sha256", "sha256"])
+    async def test_package_as_built_fails_task(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        pulp_checksums,
+        monkeypatch,
+        meta_key,
+    ):
+        """
+        A noarch artifact pointed to the package built for another
+        architecture keeps the checksum of the package it was built as,
+        which stays in Pulp unsigned with the same file name. A package
+        reported with that checksum is the package before signing.
+        """
+        data = multi_platform_sign_task
+        repointed = data["artifacts"][1]
+        built_sha256 = "b" * 64
+        repointed.meta = {meta_key: built_sha256}
+        await async_session.commit()
+        assert built_sha256 not in pulp_checksums.values()
+        packages = _signed_packages(
+            data["artifacts"], data["sign_key"].fingerprint
+        )
+        packages[1]["sha256"] = built_sha256
+        self._found_in_pulp(monkeypatch, packages)
+        pulp_client = SimpleNamespace(modify_repository=AsyncMock())
+        monkeypatch.setattr(
+            "alws.crud.sign_task.PulpClient", lambda *args: pulp_client
+        )
+        payload = SignTaskComplete(
+            build_id=data["build"].id,
+            success=True,
+            packages=packages,
+        )
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        await self._assert_task_failed(async_session, data)
+        sign_task = await async_session.scalar(
+            select(models.SignTask)
+            .where(models.SignTask.id == data["sign_task"].id)
+            .execution_options(populate_existing=True)
+        )
+        assert packages[1]["name"] in sign_task.error_message
+        pulp_client.modify_repository.assert_not_awaited()
+
+    async def test_signed_build_fails_task(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        monkeypatch,
+    ):
+        """
+        A task created before its build was signed by another one is not
+        completed, whatever it reports: the packages before signing are
+        no longer the ones the artifacts point to.
+        """
+        data = multi_platform_sign_task
+        data["build"].signed = True
+        await async_session.commit()
+        packages = _signed_packages(
+            data["artifacts"], data["sign_key"].fingerprint
+        )
+        self._found_in_pulp(monkeypatch, packages)
+        pulp_client = SimpleNamespace(modify_repository=AsyncMock())
+        monkeypatch.setattr(
+            "alws.crud.sign_task.PulpClient", lambda *args: pulp_client
+        )
+        payload = SignTaskComplete(
+            build_id=data["build"].id,
+            success=True,
+            packages=packages,
+        )
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        sign_task = await async_session.scalar(
+            select(models.SignTask)
+            .where(models.SignTask.id == data["sign_task"].id)
+            .execution_options(populate_existing=True)
+        )
+        assert sign_task.status == SignStatus.FAILED
+        assert "already signed" in sign_task.error_message
+        for artifact in data["artifacts"]:
+            artifact = await async_session.scalar(
+                select(models.BuildTaskArtifact)
+                .where(models.BuildTaskArtifact.id == artifact.id)
+                .execution_options(populate_existing=True)
+            )
+            assert artifact.sign_key_id is None
+            assert artifact.href.startswith("test-")
         pulp_client.modify_repository.assert_not_awaited()
 
     @pytest.mark.parametrize(

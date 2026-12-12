@@ -51,12 +51,16 @@ def _repoint_artifact(
 ):
     if artifact.href != href and artifact.meta and 'sha256' in artifact.meta:
         # the checksum was recorded for the package the artifact pointed
-        # to, which is not the one it points to from now on
-        artifact.meta = {
+        # to, which is not the one it points to from now on. It is kept as
+        # the checksum of the package built: that package stays in Pulp
+        # unsigned, and must not be taken for a signed one.
+        meta = {
             key: value
             for key, value in artifact.meta.items()
             if key != 'sha256'
         }
+        meta.setdefault('built_sha256', artifact.meta['sha256'])
+        artifact.meta = meta
     artifact.href = href
     artifact.cas_hash = cas_hash
 

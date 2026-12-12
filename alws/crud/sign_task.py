@@ -672,29 +672,51 @@ def _check_signed_packages(
     return checked, None
 
 
+def _get_unsigned_checksums(
+    artifacts: typing.List[models.BuildTaskArtifact],
+) -> typing.Set[str]:
+    """
+    Returns the sha256 checksums of the packages of an unsigned build:
+    the ones the artifacts point to in Pulp, which are handed out for
+    signing, and the ones they were built as, recorded in their meta.
+
+    The href of a noarch artifact is pointed to the package built for
+    another architecture once every architecture is built, and the
+    package it was built as stays in Pulp unsigned, with the same file
+    name. Its checksum is kept in the meta, as 'built_sha256' or, for
+    artifacts pointed to another package before that was done, as
+    'sha256'.
+    """
+    checksums = set(_get_artifacts_sha256(artifacts).values())
+    for artifact in artifacts:
+        meta = artifact.meta or {}
+        checksums.add(meta.get("sha256"))
+        checksums.add(meta.get("built_sha256"))
+    checksums.discard(None)
+    return checksums
+
+
 def _check_packages_changed(
     reported: typing.List[sign_schema.SignedRpmInfo],
-    unsigned_checksums: typing.Dict[int, typing.Optional[str]],
+    unsigned_checksums: typing.Set[str],
 ) -> typing.Optional[str]:
     """
     Returns an error message if a package reported as signed has the
-    checksum of a package of the task as it was handed out, given by
-    artifact id, which is the package before signing.
+    checksum of a package of the build before signing.
 
     Signing always changes a package: the sign node replaces its
     signature with a new one, which carries its creation time, even
     when the package is already signed with the same key.
     """
-    handed_out = {
-        checksum for checksum in unsigned_checksums.values() if checksum
-    }
     unchanged = sorted(
-        package.name for package in reported if package.sha256 in handed_out
+        package.name
+        for package in reported
+        if package.sha256 in unsigned_checksums
     )
     if unchanged:
         return (
-            "Packages reported as signed are the packages handed out "
-            "for signing: " + ", ".join(unchanged)
+            "Packages reported as signed are packages of the build "
+            "before signing: " + ", ".join(unchanged)
         )
     return None
 
@@ -824,6 +846,22 @@ async def complete_sign_task(
             .options(selectinload(models.Build.repos))
         )
         build = builds.scalars().first()
+        # A build is signed once: no task is created for a signed build,
+        # but tasks created while it was unsigned can still be handed out
+        # after another one signed it. Its artifacts then point to the
+        # signed packages, and the packages before signing are no longer
+        # the ones a report is checked against.
+        if build.signed:
+            logging.error(
+                "Sign task %s: build %s is already signed",
+                sign_task_id,
+                build_id,
+            )
+            return await __failed_post_processing(
+                sign_task,
+                stats,
+                f"Build {build_id} is already signed",
+            )
         source_rpms = await db.execute(
             select(models.SourceRpm)
             .where(models.SourceRpm.build_id == build_id)
@@ -903,7 +941,7 @@ async def complete_sign_task(
         if not error_message:
             error_message = _check_packages_changed(
                 signed_packages,
-                _get_artifacts_sha256([rpm.artifact for rpm in all_rpms]),
+                _get_unsigned_checksums([rpm.artifact for rpm in all_rpms]),
             )
         if error_message:
             logging.error("Sign task %s: %s", sign_task_id, error_message)
