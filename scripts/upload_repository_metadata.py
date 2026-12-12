@@ -437,7 +437,13 @@ async def main():
     if args.comps_file:
         comps_content = read_metadata_file(args.comps_file)
     async with get_async_db_session() as session:
-        uploader = MetadataUploader(session, args.repo_name)
+        # an operator tool run with the server credentials, used by release
+        # engineers to fix the metadata of released modules in place
+        uploader = MetadataUploader(
+            session,
+            args.repo_name,
+            can_change_shared_content=True,
+        )
         await uploader.process_uploaded_files(
             as_upload_file(module_content),
             as_upload_file(comps_content),

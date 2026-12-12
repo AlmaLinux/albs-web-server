@@ -33,6 +33,7 @@ from alws.utils.modularity import (
     RpmArtifact,
     get_modified_refs_list,
 )
+from alws.utils.mock_options import check_mock_options
 from alws.utils.parsing import clean_release, get_clean_distr_name
 
 __all__ = ['BuildTaskRef', 'BuildCreate', 'Build', 'BuildsResponse']
@@ -63,6 +64,10 @@ class BuildTaskRef(BaseModel):
         parsed_url = urllib.parse.urlparse(self.url)
         git_name = parsed_url.path.split('/')[-1]
         return git_name.replace('.git', '')
+
+    _check_mock_options = field_validator('mock_options')(
+        lambda cls, value: check_mock_options(value)
+    )
 
     def module_stream_from_ref(self):
         if 'stream-' in self.git_ref:
@@ -133,6 +138,10 @@ class BuildCreate(BaseModel):
     platform_flavors: typing.Optional[typing.List[int]] = None
     is_secure_boot: bool = False
     product_id: int
+
+    _check_mock_options = field_validator('mock_options')(
+        lambda cls, value: check_mock_options(value)
+    )
 
 
 class BuildPlatform(BaseModel):

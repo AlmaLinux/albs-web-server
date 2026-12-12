@@ -1,9 +1,11 @@
 import copy
+import datetime
 import functools
 import itertools
 import os
 import pathlib
 import re
+import urllib.parse
 from typing import Any, Dict, List, Union
 
 import createrepo_c as cr
@@ -109,6 +111,21 @@ def get_verbose_errata_title(title: str, severity: str) -> str:
     ) and capitalized_severity not in ("", "None"):
         title = f"{capitalized_severity}: {title}"
     return title
+
+
+COPYRIGHT_YEAR_RE = re.compile(r"\{\{\s*year\s*\}\}")
+
+
+def render_copyright(copyright: str) -> str:
+    """
+    Fill in the current year in the copyright of a platform.
+
+    The copyright is not rendered as a template: `{{ year }}` is the only
+    placeholder it supports, and any other text is kept as it is.
+    """
+    return COPYRIGHT_YEAR_RE.sub(
+        str(datetime.datetime.utcnow().year), copyright
+    )
 
 
 def debrand_id(rec_id: str) -> str:
@@ -427,15 +444,64 @@ def errata_page_template_source() -> str:
     return ERRATA_PAGE_TEMPLATE.read_text()
 
 
+def is_http_url(url) -> bool:
+    """Whether a URL is safe to link to from an errata page."""
+    if not isinstance(url, str):
+        return False
+    return urllib.parse.urlsplit(url.strip()).scheme.lower() in (
+        "http",
+        "https",
+    )
+
+
 @functools.lru_cache(maxsize=1)
 def _errata_page_template() -> jinja2.Template:
     # Compiled once: the pages of every erratum of a platform are
     # generated in a row
-    return jinja2.Template(errata_page_template_source())
+    env = jinja2.Environment(autoescape=True)
+    env.tests["http_url"] = is_http_url
+    return env.from_string(errata_page_template_source())
+
+
+# Real ids are around 20 characters long; the cap keeps the names of the
+# files named after an id well below the file name limit of 255 bytes
+ERRATUM_ID_MAX_LENGTH = 128
+# ALSA-2024:1234, ALBA-2024:A001, ALEA-2025:107608, ...
+ERRATUM_ID_RE = re.compile(
+    rf"[A-Za-z0-9][A-Za-z0-9._:-]{{0,{ERRATUM_ID_MAX_LENGTH - 1}}}"
+)
+
+
+def is_valid_erratum_id(erratum_id) -> bool:
+    """
+    Whether an erratum id is safe to use in file names: errata pages, OSV
+    files, etc. are named after it.
+    """
+    return isinstance(erratum_id, str) and bool(
+        ERRATUM_ID_RE.fullmatch(erratum_id)
+    )
+
+
+def check_erratum_id(erratum_id: str) -> str:
+    """
+    Return the erratum id as it is, or raise ValueError if it cannot be
+    used as a file name, for example if it contains a path separator or
+    is longer than ERRATUM_ID_MAX_LENGTH characters.
+    """
+    if not is_valid_erratum_id(erratum_id):
+        raise ValueError(f"Invalid erratum id: {erratum_id!r}")
+    return erratum_id
 
 
 def errata_page_file_name(errata) -> str:
-    return "{0}.html".format(errata["updateinfo_id"].replace(":", "-"))
+    """
+    Return the name of the HTML page of an erratum.
+
+    Raises ValueError if the erratum id cannot be used as a file name,
+    for example if it contains a path separator.
+    """
+    updateinfo_id = check_erratum_id(errata["updateinfo_id"])
+    return "{0}.html".format(updateinfo_id.replace(":", "-"))
 
 
 def dump_errata_to_html(errata):

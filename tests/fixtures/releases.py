@@ -48,3 +48,28 @@ def mock_get_packages_from_64_bit_repos(monkeypatch):
         "alws.release_planner.get_rpm_packages_from_repository",
         func,
     )
+
+
+@pytest.fixture(autouse=True)
+def mock_get_content_ids_in_repository(monkeypatch):
+    # there's no Pulp database in tests: repositories hold nothing
+    def func(*args, **kwargs):
+        return set()
+
+    monkeypatch.setattr(
+        "alws.release_planner.get_content_ids_in_repository",
+        func,
+    )
+
+
+@pytest.fixture
+def repositories_hold_release_packages(monkeypatch):
+    # the repositories hold whatever is looked for, e.g. once the release
+    # was committed
+    def func(repo_id, content_ids, *args, **kwargs):
+        return set(content_ids)
+
+    monkeypatch.setattr(
+        "alws.release_planner.get_content_ids_in_repository",
+        func,
+    )
