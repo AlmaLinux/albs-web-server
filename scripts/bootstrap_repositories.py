@@ -103,13 +103,15 @@ async def get_repository(
                     distro = await pulp_client.get_rpm_distro(
                         f"{repo_name}-distro"
                     )
-                    if not distro:
-                        distro = await pulp_client.create_rpm_distro(
+                    if distro:
+                        repo_url = distro["base_url"]
+                    else:
+                        # returns the base URL of the new distribution
+                        repo_url = await pulp_client.create_rpm_distro(
                             repo_name,
                             repo["pulp_href"],
                             base_path_start="prod",
                         )
-                    repo_url = distro["base_url"]
                     repo_href = repo["pulp_href"]
                 else:
                     layout = settings.pulp_production_repo_layout
