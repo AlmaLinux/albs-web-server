@@ -501,11 +501,18 @@ async def test_module_defaults_already_in_repository_are_kept(pulp_module):
 async def build_repos(async_session: AsyncSession, pulp_module):
     """
     The target repository belongs to a product. 'build-repo' and
-    'build-debug-repo' are repositories of a build of the product,
-    'other-build-repo' is a repository of a build outside it.
+    'build-debug-repo' are repositories of a build of the product's
+    team in the product, 'foreign-build-repo' is a repository of a
+    build of another team added to the product and 'other-build-repo'
+    is a repository of a build outside it.
     """
     _, repo_ids, _ = pulp_module
-    names = ("build-repo", "build-debug-repo", "other-build-repo")
+    names = (
+        "build-repo",
+        "build-debug-repo",
+        "foreign-build-repo",
+        "other-build-repo",
+    )
     with open_session("pulp") as pulp_db:
         for name in names:
             repo_ids[name] = uuid.uuid4()
@@ -524,10 +531,25 @@ async def build_repos(async_session: AsyncSession, pulp_module):
         )
         for name in ("target-repo", *names)
     }
+    product_team = models.Team(
+        name="uploader-test-team",
+        owner_id=ADMIN_USER_ID,
+    )
+    foreign_team = models.Team(
+        name="uploader-test-foreign-team",
+        owner_id=ADMIN_USER_ID,
+    )
     product_build = models.Build(
         owner_id=ADMIN_USER_ID,
         mock_options={},
+        team=product_team,
         repos=[repos["build-repo"], repos["build-debug-repo"]],
+    )
+    foreign_build = models.Build(
+        owner_id=ADMIN_USER_ID,
+        mock_options={},
+        team=foreign_team,
+        repos=[repos["foreign-build-repo"]],
     )
     other_build = models.Build(
         owner_id=ADMIN_USER_ID,
@@ -537,13 +559,15 @@ async def build_repos(async_session: AsyncSession, pulp_module):
     product = models.Product(
         name="uploader-test-product",
         owner_id=ADMIN_USER_ID,
+        team=product_team,
         repositories=[repos["target-repo"]],
-        builds=[product_build],
+        builds=[product_build, foreign_build],
     )
     async_session.add_all([product, other_build])
     await async_session.commit()
     yield repos
-    build_ids = [product_build.id, other_build.id]
+    build_ids = [product_build.id, foreign_build.id, other_build.id]
+    team_ids = [product_team.id, foreign_team.id]
     await async_session.execute(
         delete(models.ProductBuilds).where(
             models.ProductBuilds.c.product_id == product.id
@@ -564,6 +588,9 @@ async def build_repos(async_session: AsyncSession, pulp_module):
     )
     await async_session.execute(
         delete(models.Build).where(models.Build.id.in_(build_ids))
+    )
+    await async_session.execute(
+        delete(models.Team).where(models.Team.id.in_(team_ids))
     )
     await async_session.execute(
         delete(models.Repository).where(
@@ -620,6 +647,10 @@ async def test_module_of_own_build_repositories_is_updated(
     [
         ("other-build-repo",),
         ("build-repo", "other-product-repo"),
+        # a build of another team added to the product is not one of
+        # the product's own
+        ("foreign-build-repo",),
+        ("build-repo", "foreign-build-repo"),
     ],
 )
 async def test_module_of_unrelated_repository_is_not_changed(

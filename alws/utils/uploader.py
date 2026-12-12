@@ -62,7 +62,12 @@ class MetadataUploader:
         """
         Returns the IDs of the builds whose repositories may share content
         with the given repository: the builds of the products the
-        repository belongs to, or the build of a build repository.
+        repository belongs to that belong to the team of the product, or
+        the build of a build repository.
+
+        Being in a product does not make a build one of the product's
+        own: builds of other teams may be added to it, and their
+        repositories are not counted as related.
         """
         target_ids = select(models.Repository.id).where(
             models.Repository.pulp_href == repo_href
@@ -75,8 +80,19 @@ class MetadataUploader:
                     models.ProductRepositories.c.product_id
                     == models.ProductBuilds.c.product_id,
                 )
+                .join(
+                    models.Product,
+                    models.Product.id == models.ProductBuilds.c.product_id,
+                )
+                .join(
+                    models.Build,
+                    models.Build.id == models.ProductBuilds.c.build_id,
+                )
                 .where(
-                    models.ProductRepositories.c.repository_id.in_(target_ids)
+                    models.ProductRepositories.c.repository_id.in_(
+                        target_ids
+                    ),
+                    models.Build.team_id == models.Product.team_id,
                 )
             )
         ).scalars().all()
