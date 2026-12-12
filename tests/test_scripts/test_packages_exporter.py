@@ -841,6 +841,35 @@ def test_rss_description_is_escaped():
     assert html.unescape(content) == f"<pre>{description}</pre>"
 
 
+def test_rss_skips_errata_with_invalid_id(caplog):
+    modern_cache = {
+        "data": [
+            {
+                "id": erratum_id,
+                "title": "Moderate: foo security update",
+                "description": "",
+                "updated_date": updated_date,
+            }
+            for erratum_id, updated_date in (
+                ("ALSA-2024:0001", 1704240000),
+                ("../../evil<x>", 1704250000),
+                ("ALSA-2024:0002", 1704260000),
+            )
+        ]
+    }
+    with caplog.at_level(logging.WARNING, logger="test-packages-exporter"):
+        rss = asyncio.run(
+            _make_exporter().generate_rss("AlmaLinux-8", modern_cache)
+        )
+    items = ElementTree.fromstring(rss).findall("channel/item")
+    assert sorted(item.find("link").text for item in items) == [
+        "https://errata.almalinux.org/8/ALSA-2024-0001.html",
+        "https://errata.almalinux.org/8/ALSA-2024-0002.html",
+    ]
+    assert "evil" not in rss
+    assert "Skipping the RSS entry of erratum '../../evil<x>'" in caplog.text
+
+
 class TestSignatureCheckOfUnchangedRepositories:
     def _make(self, tmp_path, monkeypatch, unchanged, full_check=False):
         checked = []

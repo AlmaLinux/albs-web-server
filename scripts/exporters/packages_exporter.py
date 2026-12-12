@@ -42,6 +42,7 @@ from alws.utils.errata import (
     extract_errata_metadata,
     extract_errata_metadata_modern,
     find_metadata,
+    is_valid_erratum_id,
     generate_errata_page,
     iter_updateinfo,
     merge_errata_records,
@@ -509,7 +510,17 @@ class PackagesExporter(BasePulpExporter):
         dist_name = platform.replace('-', ' ')
         dist_version = platform.split('-')[-1]
 
-        errata_data = modern_cache['data']
+        # An erratum with an invalid id has no HTML page to link to, the
+        # same as it has no OSV data, so it is left out of the feed
+        errata_data = []
+        for erratum in modern_cache['data']:
+            if not is_valid_erratum_id(erratum.get('id')):
+                self.logger.warning(
+                    "Skipping the RSS entry of erratum %r: invalid id",
+                    erratum.get('id'),
+                )
+                continue
+            errata_data.append(erratum)
         sorted_errata_data = sorted(
             errata_data,
             key=lambda k: k['updated_date'],
