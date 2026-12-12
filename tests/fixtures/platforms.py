@@ -16,7 +16,7 @@ async def base_platform(
     async_session: AsyncSession,
 ) -> AsyncIterable[models.Platform]:
     with open("reference_data/platforms.yaml", "rt") as file:
-        loader = yaml.Loader(file)
+        loader = yaml.SafeLoader(file)
         platform_data = loader.get_data()[0]
     schema = platform_schema.PlatformCreate(**platform_data).model_dump()
     schema["repos"] = []

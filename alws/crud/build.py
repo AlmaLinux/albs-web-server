@@ -28,7 +28,13 @@ async def create_build(
     build: build_schema.BuildCreate,
     user_id: int,
 ) -> models.Build:
-    logging.error('Build info: %s', build.model_dump())
+    # Not the payload itself: source URLs may carry credentials
+    logging.info(
+        'Creating a build of %d tasks for product %s by user %s',
+        len(build.tasks),
+        build.product_id,
+        user_id,
+    )
     product = (
         (
             await db.execute(

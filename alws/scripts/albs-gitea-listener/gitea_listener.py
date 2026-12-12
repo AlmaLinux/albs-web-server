@@ -17,7 +17,7 @@ import urllib
 
 import requests
 from git_cacher import load_redis_cache, save_redis_cache
-from gitea_models import GiteaListenerConfig, PushedEvent
+from gitea_models import GiteaListenerConfig, PushedEvent, is_trusted_event
 from paho.mqtt import client as mqtt_client
 from redis import asyncio as aioredis
 from ruamel.yaml import YAML
@@ -156,6 +156,13 @@ def subscribe(client: mqtt_client, config: GiteaListenerConfig):
         try:
             received = json.loads(msg.payload.decode())
             received = PushedEvent(**received)
+            if not is_trusted_event(received, config):
+                LOGGER.warning(
+                    'Ignoring an event from %s topic: untrusted repository '
+                    'URL or webhook secret',
+                    msg.topic,
+                )
+                return
             LOGGER.info(
                 f'Received new event from {msg.topic} topic: '
                 f'ref {received.ref} commit {received.after} '

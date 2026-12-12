@@ -10,3 +10,8 @@ mqtt_queue_password:
 mqtt_queue_clean_session: False
 albs_jwt_token:
 albs_address: http://web_server:8080
+# builds are created only for repositories under these URL prefixes
+allowed_clone_url_prefixes:
+  - https://git.almalinux.org/
+# when set, events must carry this Gitea webhook secret
+webhook_secret:

@@ -1,6 +1,7 @@
+import re
 import typing
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from alws.schemas.platform_schema import Platform
 from alws.schemas.repository_schema import Repository
@@ -8,6 +9,9 @@ from alws.schemas.team_schema import Team
 from alws.schemas.user_schema import PublicUser
 
 __all__ = ['ProductCreate', 'Product', 'ProductOpResult']
+
+# The name goes into Pulp repository names, export paths and .repo files
+PRODUCT_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,99}')
 
 
 class ProductCreate(BaseModel):
@@ -17,6 +21,17 @@ class ProductCreate(BaseModel):
     description: typing.Optional[str] = None
     platforms: typing.List[Platform] = []
     is_community: bool = True
+
+    @field_validator('name')
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        if not PRODUCT_NAME_RE.fullmatch(value):
+            raise ValueError(
+                'Product name must start with a letter or a digit and may '
+                'contain only letters, digits, ".", "_", "+" and "-", up '
+                'to 100 characters'
+            )
+        return value
 
 
 class ProductBuild(BaseModel):

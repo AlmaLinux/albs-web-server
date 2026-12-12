@@ -166,7 +166,10 @@ def get_test_task_module(
     )
 
 
-async def get_available_test_tasks(session: AsyncSession) -> List[dict]:
+async def get_available_test_tasks(
+    session: AsyncSession,
+    claimed_by: Optional[str] = None,
+) -> List[dict]:
     response = []
     updated_tasks = []
     test_tasks = await session.execute(
@@ -227,6 +230,7 @@ async def get_available_test_tasks(session: AsyncSession) -> List[dict]:
         repositories = get_repos_for_test_task(task)
         task.status = TestTaskStatus.STARTED
         task.scheduled_at = datetime.datetime.utcnow()
+        task.claimed_by = claimed_by
         test_configuration = task.build_task.ref.test_configuration
         test_distr_version = (
             f'{platform.distr_version}-kitten'

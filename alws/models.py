@@ -46,6 +46,7 @@ __all__ = [
     "ErrataRecord",
     "NewErrataRecord",
     "Platform",
+    "ServiceToken",
     "SignKey",
     "SignTask",
     "User",
@@ -620,6 +621,12 @@ class BuildTask(TimeMixin, Base):
     error: Mapped[Optional[str]] = mapped_column(
         sqlalchemy.Text, nullable=True, default=None
     )
+    # ID of the service token the task was handed out to, see
+    # alws.auth.service_tokens. NULL when it was taken with a token that
+    # has no ID.
+    claimed_by: Mapped[Optional[str]] = mapped_column(
+        sqlalchemy.Text, nullable=True
+    )
 
 
 class BuildTaskRef(Base):
@@ -957,6 +964,36 @@ class UserAccessToken(SQLAlchemyBaseAccessTokenTable[int], Base):
         )
 
 
+class ServiceToken(Base):
+    """
+    A token issued to a build node, a sign node or the test system, by
+    scripts/generate_token.py. The token carries the ID as its "jti"
+    claim, and is accepted only while its row exists and isn't revoked.
+    """
+
+    __tablename__ = "service_tokens"
+
+    id: Mapped[str] = mapped_column(sqlalchemy.Text, primary_key=True)
+    name: Mapped[str] = mapped_column(sqlalchemy.Text, nullable=False)
+    user_id: Mapped[int] = mapped_column(
+        sqlalchemy.Integer,
+        sqlalchemy.ForeignKey("users.id", ondelete="cascade"),
+        nullable=False,
+        index=True,
+    )
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        sqlalchemy.DateTime,
+        nullable=False,
+        default=datetime.datetime.utcnow,
+    )
+    expires_at: Mapped[Optional[datetime.datetime]] = mapped_column(
+        sqlalchemy.DateTime, nullable=True
+    )
+    revoked_at: Mapped[Optional[datetime.datetime]] = mapped_column(
+        sqlalchemy.DateTime, nullable=True
+    )
+
+
 class User(SQLAlchemyBaseUserTable[int], Base):
     __tablename__ = "users"
 
@@ -1211,6 +1248,12 @@ class TestTask(TimeMixin, Base):
         "PerformanceStats",
         back_populates="test_task",
     )
+    # ID of the service token the task was handed out to, see
+    # alws.auth.service_tokens. NULL when it was taken with a token that
+    # has no ID.
+    claimed_by: Mapped[Optional[str]] = mapped_column(
+        sqlalchemy.Text, nullable=True
+    )
 
 
 class TestTaskArtifact(Base):
@@ -1421,6 +1464,17 @@ class GenKeyTask(Base):
         sqlalchemy.ForeignKey("products.id"),
         nullable=False,
     )
+    # When a sign node took the task, see
+    # alws.crud.sign_task.requeue_stale_gen_key_tasks()
+    ts: Mapped[Optional[datetime.datetime]] = mapped_column(
+        sqlalchemy.DateTime, nullable=True
+    )
+    # ID of the service token the task was handed out to, see
+    # alws.auth.service_tokens. NULL when it was taken with a token that
+    # has no ID.
+    claimed_by: Mapped[Optional[str]] = mapped_column(
+        sqlalchemy.Text, nullable=True
+    )
 
 
 class SignTask(TimeMixin, Base):
@@ -1454,6 +1508,18 @@ class SignTask(TimeMixin, Base):
     )
     stats: Mapped[Optional[Dict[str, Any]]] = mapped_column(
         JSONB, nullable=True
+    )
+    # ID of the service token the task was handed out to, see
+    # alws.auth.service_tokens. NULL when it was taken with a token that
+    # has no ID.
+    claimed_by: Mapped[Optional[str]] = mapped_column(
+        sqlalchemy.Text, nullable=True
+    )
+    # When a sign node took the task, see
+    # alws.crud.sign_task.requeue_stale_sign_tasks(). NULL for tasks
+    # waiting in the queue and for those taken before it was recorded.
+    taken_at: Mapped[Optional[datetime.datetime]] = mapped_column(
+        sqlalchemy.DateTime, nullable=True
     )
 
 

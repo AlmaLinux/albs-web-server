@@ -138,7 +138,7 @@ def main():
     config_path = os.path.expanduser(os.path.expandvars(args.config))
 
     with open(config_path, "rt") as f:
-        loader = yaml.Loader(f)
+        loader = yaml.SafeLoader(f)
         flavours_data = loader.get_data()
 
     sync(setup_all())

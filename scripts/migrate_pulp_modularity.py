@@ -177,7 +177,7 @@ async def get_module_file_content(
         return []
     async with aiofiles.open(path, mode='r') as fd:
         logging.info('Load modules data by path: %s', path)
-        return list(yaml.load_all(await fd.read(), Loader=yaml.CLoader))
+        return list(yaml.load_all(await fd.read(), Loader=yaml.CSafeLoader))
 
 
 async def get_modularity_data(

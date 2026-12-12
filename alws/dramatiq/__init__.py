@@ -13,11 +13,14 @@ Dramatiq new tasks how-to:
 """
 
 import asyncio
+import logging
 
 import dramatiq
 from dramatiq.brokers.rabbitmq import RabbitmqBroker
 
-from alws.config import settings
+from alws.config import settings, warn_about_default_credentials
+
+warn_about_default_credentials(logging.getLogger(__name__))
 
 rabbitmq_broker = RabbitmqBroker(
     url=f"amqp://"

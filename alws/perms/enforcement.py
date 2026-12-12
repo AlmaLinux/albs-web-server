@@ -37,7 +37,11 @@ class RequestPathMiddleware:
     async def __call__(self, scope, receive, send):
         if scope['type'] in ('http', 'websocket'):
             method = scope.get('method', 'WEBSOCKET')
-            token = _request_line.set(f'{method} {scope.get("path", "")}')
+            # The path comes percent-decoded: escape the line breaks and
+            # other control characters it may hold, so that it can't
+            # fake log lines
+            path = scope.get('path', '').encode('unicode_escape')
+            token = _request_line.set(f'{method} {path.decode("ascii")}')
             try:
                 await self.app(scope, receive, send)
             finally:

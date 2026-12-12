@@ -60,6 +60,18 @@ FUNCTION_DURATION = Histogram(
 # Endpoints we never want to instrument (avoid scrape self-noise).
 _EXCLUDED_PATHS = frozenset({"/metrics"})
 
+# Any other request method is counted as "other": the method of a request
+# is whatever token the client sent, and each would be a new time series.
+_KNOWN_METHODS = frozenset({
+    "GET",
+    "HEAD",
+    "POST",
+    "PUT",
+    "PATCH",
+    "DELETE",
+    "OPTIONS",
+})
+
 
 def metrics_app():
     """Return the ASGI app to mount at ``/metrics``.
@@ -73,6 +85,11 @@ def metrics_app():
         multiprocess.MultiProcessCollector(registry)
         return make_asgi_app(registry=registry)
     return make_asgi_app()
+
+
+def _method_label(request: Request) -> str:
+    method = request.method
+    return method if method in _KNOWN_METHODS else "other"
 
 
 def _endpoint_label(request: Request) -> str:
@@ -109,7 +126,11 @@ class PrometheusMiddleware(BaseHTTPMiddleware):
             return response
         finally:
             elapsed = time.perf_counter() - start
-            labels = (request.method, _endpoint_label(request), str(status))
+            labels = (
+                _method_label(request),
+                _endpoint_label(request),
+                str(status),
+            )
             HTTP_REQUEST_DURATION.labels(*labels).observe(elapsed)
             HTTP_REQUEST_TOTAL.labels(*labels).inc()
 

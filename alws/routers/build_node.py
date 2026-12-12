@@ -7,11 +7,13 @@ from fastapi_sqla import AsyncSessionDependency
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import dramatiq
+from alws.auth.service_tokens import get_token_id
 from alws.config import settings
 from alws.constants import BuildTaskRefType, BuildTaskStatus
 from alws.crud import build_node
 from alws.dependencies import get_async_db_key
-from alws.perms.dependencies import require_service
+from alws.models import User
+from alws.perms.dependencies import require_service, require_task_claim
 from alws.schemas import build_node_schema
 
 # Only build nodes take build tasks and report their results
@@ -26,10 +28,13 @@ router = APIRouter(
 async def ping(
     node_status: build_node_schema.Ping,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(require_service),
 ):
     if not node_status.active_tasks:
         return {}
-    await build_node.ping_tasks(db, node_status.active_tasks)
+    await build_node.ping_tasks(
+        db, node_status.active_tasks, get_token_id(user)
+    )
     return {}
 
 
@@ -38,11 +43,13 @@ async def build_done(
     build_done_: build_node_schema.BuildDone,
     response: Response,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(require_service),
 ):
     build_task = await build_node.get_build_task(db, build_done_.task_id)
     if BuildTaskStatus.is_finished(build_task.status):
         response.status_code = status.HTTP_409_CONFLICT
         return {"ok": False}
+    require_task_claim(build_task.claimed_by, user)
     # We're setting build task timestamp to 3 hours upwards, so
     # dramatiq can have a time to complete task and build node
     # won't rebuild task again and again while it's in the queue
@@ -63,8 +70,11 @@ async def build_done(
 async def get_task(
     request: build_node_schema.RequestTask,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
+    user: User = Depends(require_service),
 ):
-    task = await build_node.get_available_build_task(db, request)
+    task = await build_node.get_available_build_task(
+        db, request, claimed_by=get_token_id(user)
+    )
     if not task:
         return
     # generate full url to builted SRPM for using less memory in database

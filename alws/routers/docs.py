@@ -54,8 +54,15 @@ async def render_document(chapter: str, article: str):
             },
             status_code=status.HTTP_404_NOT_FOUND,
         )
-    article_path = os.path.join(doc_path, chapter, article)
-    if not os.path.exists(article_path):
+    # Only the articles list_documents() shows: a markdown file in a
+    # chapter directory of the documentation
+    doc_root = os.path.realpath(doc_path)
+    article_path = os.path.realpath(os.path.join(doc_root, chapter, article))
+    if (
+        os.path.dirname(os.path.dirname(article_path)) != doc_root
+        or not article_path.endswith('.md')
+        or not os.path.isfile(article_path)
+    ):
         return JSONResponse(
             content={
                 'message': f'Article="{chapter}/{article}" doesn`t exist'
