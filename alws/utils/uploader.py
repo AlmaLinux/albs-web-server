@@ -424,6 +424,47 @@ class MetadataUploader:
                     defaults_hrefs.append(href)
         return db_modules, module_hrefs, defaults_hrefs
 
+    async def link_modules_to_build_tasks(
+        self,
+        db_modules: typing.List[models.RpmModule],
+    ) -> None:
+        """
+        Records the modules created by an upload to a build repository as
+        the modules of the build tasks of that repository. Modules
+        uploaded to any other repository belong to no build task, so no
+        record of them is kept.
+        """
+        re_result = re.search(
+            # AlmaLinux-8-s390x-0000-debug-br
+            r".+-(?P<arch>\w+)-(?P<build_id>\d+)(-br|-debug-br)$",
+            self.repo_name,
+            flags=re.IGNORECASE,
+        )
+        if not re_result:
+            return
+        re_result = re_result.groupdict()
+        build_tasks = (
+            (
+                await self.session.execute(
+                    select(models.BuildTask)
+                    .where(
+                        models.BuildTask.build_id == int(re_result["build_id"]),
+                        models.BuildTask.arch == re_result["arch"],
+                    )
+                    .options(selectinload(models.BuildTask.rpm_modules))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not build_tasks:
+            return
+        self.session.add_all(db_modules)
+        for task in build_tasks:
+            task.rpm_modules = db_modules
+            self.session.add(task)
+        await self.session.flush()
+
     async def upload_modules(
         self,
         repo_href: str,
@@ -436,36 +477,7 @@ class MetadataUploader:
             repo_href=repo_href,
         )
         if db_modules and not dry_run:
-            self.session.add_all(db_modules)
-            await self.session.flush()
-            # we need to update module if we update template in build repo
-            re_result = re.search(
-                # AlmaLinux-8-s390x-0000-debug-br
-                r".+-(?P<arch>\w+)-(?P<build_id>\d+)(-br|-debug-br)$",
-                self.repo_name,
-                flags=re.IGNORECASE,
-            )
-            if not re_result:
-                return
-            re_result = re_result.groupdict()
-            build_tasks = (
-                (
-                    await self.session.execute(
-                        select(models.BuildTask)
-                        .where(
-                            models.BuildTask.build_id == int(re_result["build_id"]),
-                            models.BuildTask.arch == re_result["arch"],
-                        )
-                        .options(selectinload(models.BuildTask.rpm_modules))
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            for task in build_tasks:
-                task.rpm_modules = db_modules
-                self.session.add(task)
-            await self.session.flush()
+            await self.link_modules_to_build_tasks(db_modules)
 
         final_additions = module_hrefs.copy()
         if defaults_hrefs:

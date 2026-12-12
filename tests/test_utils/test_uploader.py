@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import status
 from fastapi_sqla import open_session
-from sqlalchemy import delete, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import models
@@ -751,3 +751,48 @@ async def test_unchanged_module_does_not_publish_other_repositories(
     uploader.pulp.create_rpm_publication.assert_awaited_once_with(
         repo_href(repo_ids["target-repo"])
     )
+
+
+async def test_new_module_is_added_to_product_repository(
+    async_session: AsyncSession,
+    pulp_module,
+    monkeypatch,
+):
+    """
+    A new module uploaded to a repository other than a build repository
+    is added to it and published, without a record of it in the build
+    system, which only keeps the modules of build tasks.
+    """
+    _, repo_ids, _ = pulp_module
+    monkeypatch.setattr(
+        "alws.utils.uploader."
+        "get_removed_rpm_packages_from_latest_repo_version",
+        lambda repo_id: [],
+    )
+    uploader = make_uploader(session=async_session)
+    new_module_href = f"/pulp/api/v3/content/rpm/modulemds/{uuid.uuid4()}/"
+    uploader.pulp.create_module.return_value = new_module_href
+    uploader.pulp.get_repo_modules.return_value = ["old-module-href"]
+
+    await uploader.upload_modules(
+        repo_href(repo_ids["target-repo"]),
+        module_content().replace("abcdef12", "fedcba21"),
+    )
+
+    uploader.pulp.create_module.assert_awaited_once()
+    uploader.pulp.modify_repository.assert_awaited_once_with(
+        repo_href(repo_ids["target-repo"]),
+        add=[new_module_href],
+        remove=["old-module-href"],
+    )
+    uploader.pulp.create_rpm_publication.assert_awaited_once_with(
+        repo_href(repo_ids["target-repo"])
+    )
+    db_modules = (
+        await async_session.execute(
+            select(models.RpmModule).where(
+                models.RpmModule.pulp_href == new_module_href
+            )
+        )
+    ).scalars().all()
+    assert db_modules == []
