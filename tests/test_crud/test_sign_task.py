@@ -8,12 +8,13 @@ from fastapi_sqla import open_async_session
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from alws import models
+from alws import dramatiq, models
 from alws.constants import SignStatus
 from alws.crud.sign_task import (
     complete_sign_task,
     get_available_sign_task,
 )
+from alws.routers import sign_task as sign_task_router
 from alws.schemas.sign_schema import AvailableSignTask, SignTaskComplete
 from tests.constants import ADMIN_USER_ID
 
@@ -840,3 +841,77 @@ class TestCompleteSignTask:
         assert await complete_sign_task(
             data["sign_task"].id + 1000, payload
         ) is None
+
+
+@pytest.mark.anyio
+class TestSignTaskReport:
+    @pytest.fixture
+    def sent_reports(self, monkeypatch) -> list:
+        sent = []
+        monkeypatch.setattr(
+            dramatiq.sign_task.complete_sign_task,
+            "send",
+            lambda *args: sent.append(args),
+        )
+        return sent
+
+    @staticmethod
+    async def _report(sign_task_id: int, build_id: int):
+        payload = SignTaskComplete(build_id=build_id, success=True)
+        async with open_async_session(key="async") as db:
+            return await sign_task_router.complete_sign_task(
+                sign_task_id, payload, db=db
+            )
+
+    async def test_report_is_queued(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        sent_reports: list,
+    ):
+        data = multi_platform_sign_task
+        sign_task_id = data["sign_task"].id
+
+        response = await self._report(sign_task_id, data["build"].id)
+
+        assert response == {"success": True}
+        assert [args[0] for args in sent_reports] == [sign_task_id]
+        ts = await async_session.scalar(
+            select(models.SignTask.ts)
+            .where(models.SignTask.id == sign_task_id)
+            .execution_options(populate_existing=True)
+        )
+        assert ts is not None
+
+    async def test_report_does_not_wait_for_one_being_processed(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        sent_reports: list,
+    ):
+        """
+        A repeated report of a task whose report is being processed is
+        answered without waiting for it, and is not processed again.
+        """
+        data = multi_platform_sign_task
+        sign_task_id = data["sign_task"].id
+        # the processing of the earlier report holds the task
+        await async_session.execute(
+            select(models.SignTask)
+            .where(models.SignTask.id == sign_task_id)
+            .with_for_update()
+        )
+        report = asyncio.create_task(
+            self._report(sign_task_id, data["build"].id)
+        )
+        # the report may be waiting for the lock, so it is not cancelled:
+        # the lock is released first and the report is awaited then
+        done, _ = await asyncio.wait({report}, timeout=5)
+        # the session has no changes to commit, which keeps its objects
+        # loaded, unlike a rollback
+        await async_session.commit()
+        response = await report
+
+        assert done, "The report waited for the one being processed"
+        assert response == {"success": True}
+        assert not sent_reports

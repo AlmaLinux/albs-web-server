@@ -483,6 +483,39 @@ async def get_sign_task(
     return sign_tasks.scalars().first()
 
 
+async def accept_sign_task_report(
+    db: AsyncSession,
+    sign_task_id: int,
+) -> bool:
+    """
+    Postpones the time a sign task can be handed out again for a report
+    of it to be processed, and returns whether the report is to be
+    processed.
+
+    The processing of a report holds the task row locked, for as long as
+    the signed packages take to be added in Pulp. A sign node that gets
+    no answer in time repeats its report, which must not wait for the
+    earlier one to be processed either: a locked task is skipped and
+    the report is not processed again. A report of a task that does not
+    exist is not processed either.
+    """
+    sign_task = await db.scalar(
+        select(models.SignTask)
+        .where(models.SignTask.id == sign_task_id)
+        .with_for_update(skip_locked=True)
+    )
+    if sign_task is None:
+        logging.warning(
+            "Sign task %s is being processed or does not exist, "
+            "its report is not processed again",
+            sign_task_id,
+        )
+        return False
+    sign_task.ts = datetime.datetime.utcnow() + datetime.timedelta(hours=2)
+    await db.flush()
+    return True
+
+
 async def complete_gen_key_task(
     gen_key_task_id: int,
     payload: sign_schema.GenKeyTaskComplete,
