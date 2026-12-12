@@ -27,16 +27,19 @@ def load_environment_script() -> str:
     return step["run"]
 
 
-def run_load_environment(tmp_path: Path, environment=None):
+def run_load_environment(
+    tmp_path: Path, environment=None, pr_head_sha=HEAD_SHA
+):
     work_dir = tmp_path / "work"
     work_dir.mkdir()
     if environment is not None:
         (work_dir / "environment.txt").write_text(environment)
-    # gh reports the PR to be at the commit Preflight ran for
+    # gh reports the PR to be at pr_head_sha, by default the commit
+    # Preflight ran for
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     gh = bin_dir / "gh"
-    gh.write_text(f"#!/bin/sh\necho {HEAD_SHA}\n")
+    gh.write_text(f"#!/bin/sh\necho {pr_head_sha}\n")
     gh.chmod(0o755)
     github_env = tmp_path / "github_env"
     github_env.touch()
@@ -64,6 +67,28 @@ def test_pr_number_is_passed_on(tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert github_env == "PR_NUMBER=42\n"
+
+
+def test_first_pr_number_of_a_large_file_is_passed_on(tmp_path):
+    # Far more output than a pipe holds, so a reader that stops after the
+    # first line must not make the step fail
+    result, github_env = run_load_environment(
+        tmp_path, "PR_NUMBER=42\n" + "PR_NUMBER=43\n" * 200_000
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert github_env == "PR_NUMBER=42\n"
+
+
+def test_summary_is_skipped_when_pr_moved_on(tmp_path):
+    result, github_env = run_load_environment(
+        tmp_path, "PR_NUMBER=42\n", pr_head_sha="f" * 40
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (
+        "::warning::PR #42 is not at the commit Preflight ran for"
+        in result.stdout
+    )
+    assert github_env == ""
 
 
 @pytest.mark.parametrize(
