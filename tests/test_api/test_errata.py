@@ -44,7 +44,13 @@ class TestErrataEndpoints(BaseAsyncTestCase):
         "endpoint", ["/api/v1/errata/", "/api/v1/errata/new/"]
     )
     @pytest.mark.parametrize(
-        "errata_id", ["../../ALSA-2022:0123", "ALSA-2022:0123/x", ""]
+        "errata_id",
+        [
+            "../../ALSA-2022:0123",
+            "ALSA-2022:0123/x",
+            "",
+            pytest.param("ALSA-2022:" + "1" * 300, id="too_long"),
+        ],
     )
     async def test_record_create_rejects_invalid_id(
         self,

@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from alws.models import NewErrataPackage
 from alws.schemas.errata_schema import BaseErrataRecord
 from alws.utils.errata import (
+    ERRATUM_ID_MAX_LENGTH,
     debrand_affected_cpe_list,
     debrand_comment,
     debrand_description_and_title,
@@ -579,6 +580,10 @@ def make_errata_record_payload(errata_id: str) -> dict:
         "ALBA-2024:A001",
         "ALSA-2099:A",
         "ALEA-2026:107608",
+        pytest.param(
+            "ALSA-2024:" + "1" * (ERRATUM_ID_MAX_LENGTH - len("ALSA-2024:")),
+            id="max_length",
+        ),
     ],
 )
 def test_errata_record_id_is_accepted(errata_id: str):
@@ -596,6 +601,12 @@ def test_errata_record_id_is_accepted(errata_id: str):
         "..",
         "ALSA-2024:1234\\..\\x",
         "",
+        pytest.param(
+            "ALSA-2024:"
+            + "1" * (ERRATUM_ID_MAX_LENGTH + 1 - len("ALSA-2024:")),
+            id="max_length_exceeded",
+        ),
+        pytest.param("ALSA-2024:" + "1" * 300, id="too_long_for_file_name"),
     ],
 )
 def test_errata_record_id_is_rejected(errata_id: str):

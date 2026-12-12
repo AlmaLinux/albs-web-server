@@ -463,8 +463,13 @@ def _errata_page_template() -> jinja2.Template:
     return env.from_string(errata_page_template_source())
 
 
+# Real ids are around 20 characters long; the cap keeps the names of the
+# files named after an id well below the file name limit of 255 bytes
+ERRATUM_ID_MAX_LENGTH = 128
 # ALSA-2024:1234, ALBA-2024:A001, ALEA-2025:107608, ...
-ERRATUM_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
+ERRATUM_ID_RE = re.compile(
+    rf"[A-Za-z0-9][A-Za-z0-9._:-]{{0,{ERRATUM_ID_MAX_LENGTH - 1}}}"
+)
 
 
 def is_valid_erratum_id(erratum_id) -> bool:
@@ -480,7 +485,8 @@ def is_valid_erratum_id(erratum_id) -> bool:
 def check_erratum_id(erratum_id: str) -> str:
     """
     Return the erratum id as it is, or raise ValueError if it cannot be
-    used as a file name, for example if it contains a path separator.
+    used as a file name, for example if it contains a path separator or
+    is longer than ERRATUM_ID_MAX_LENGTH characters.
     """
     if not is_valid_erratum_id(erratum_id):
         raise ValueError(f"Invalid erratum id: {erratum_id!r}")

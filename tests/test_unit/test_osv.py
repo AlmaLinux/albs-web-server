@@ -69,3 +69,20 @@ def test_erratum_with_invalid_id_is_skipped(tmp_path):
     ]
     data = json.loads((target_dir / "ALSA-2024:0002.json").read_text())
     assert data["id"] == "ALSA-2024:0002"
+
+
+def test_erratum_with_overlong_id_is_skipped(tmp_path):
+    target_dir = tmp_path / "osv" / "almalinux8"
+    target_dir.mkdir(parents=True)
+    # Too long for a file name: opening its OSV file would fail
+    export_errata_to_osv(
+        errata_records=[
+            make_record("ALSA-2024:" + "1" * 300),
+            make_record("ALSA-2024:0002"),
+        ],
+        target_dir=str(target_dir),
+        ecosystem="AlmaLinux:8",
+    )
+    assert list(tmp_path.rglob("*.json")) == [
+        target_dir / "ALSA-2024:0002.json"
+    ]
