@@ -5,6 +5,7 @@ import typing
 import urllib.parse
 from collections import defaultdict
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from fastapi_sqla import open_async_session
 from sqlalchemy import or_, update, and_
@@ -33,6 +34,29 @@ from alws.utils.copr import create_product_sign_key_repo
 from alws.utils.debuginfo import is_debuginfo_rpm
 from alws.utils.pulp_client import PulpClient
 from alws.utils.pulp_utils import get_rpm_packages_by_checksums
+from alws.utils.rpm_package import get_rpm_packages_info
+
+
+def _get_artifacts_sha256(
+    artifacts: typing.List[models.BuildTaskArtifact],
+) -> typing.Dict[int, typing.Optional[str]]:
+    """
+    Returns the sha256 checksum of every artifact, by artifact id,
+    or None for an artifact without an href or whose package or package
+    file is not found in Pulp.
+
+    The checksum is looked up in Pulp by the artifact's current href.
+    The checksum recorded in the artifact meta when the build finished
+    is not used: the href of a noarch artifact is later pointed to the
+    package built for another architecture, which can differ from the
+    one the meta was recorded for.
+    """
+    with_href = [artifact for artifact in artifacts if artifact.href]
+    pulp_info = get_rpm_packages_info(with_href) if with_href else {}
+    return {
+        artifact.id: pulp_info.get(artifact.href, {}).get("sha256")
+        for artifact in artifacts
+    }
 
 
 @dataclass(eq=True, frozen=True)
@@ -269,6 +293,24 @@ async def get_available_gen_key_task(
     return gen_key_task
 
 
+async def _fail_sign_task(
+    db: AsyncSession,
+    sign_task_id: int,
+    error_message: str,
+):
+    """
+    Fails a sign task that cannot be handed out, so that it does not
+    keep the tasks after it from being handed out.
+    """
+    logging.error("Sign task %s: %s", sign_task_id, error_message)
+    await db.execute(
+        update(models.SignTask)
+        .where(models.SignTask.id == sign_task_id)
+        .values(status=SignStatus.FAILED, error_message=error_message)
+    )
+    await db.flush()
+
+
 async def get_available_sign_task(
     db: AsyncSession,
     key_ids: typing.List[str],
@@ -315,6 +357,9 @@ async def get_available_sign_task(
     )
     build_src_rpms = build_src_rpms.scalars().all()
     if not build_src_rpms:
+        await _fail_sign_task(
+            db, sign_task.id, "The build has no source packages to sign"
+        )
         return {}
     build_binary_rpms = await db.execute(
         select(models.BinaryRpm)
@@ -327,6 +372,27 @@ async def get_available_sign_task(
     )
     build_binary_rpms = build_binary_rpms.scalars().all()
     if not build_binary_rpms:
+        await _fail_sign_task(
+            db, sign_task.id, "The build has no binary packages to sign"
+        )
+        return {}
+    checksums = _get_artifacts_sha256([
+        rpm.artifact for rpm in (*build_src_rpms, *build_binary_rpms)
+    ])
+    no_checksum = sorted(
+        rpm.artifact.name
+        for rpm in (*build_src_rpms, *build_binary_rpms)
+        if not checksums.get(rpm.artifact.id)
+    )
+    if no_checksum:
+        # the sign node checks every downloaded package against its
+        # checksum, a package without one cannot be signed
+        await _fail_sign_task(
+            db,
+            sign_task.id,
+            "Cannot find the sha256 checksum of the packages: "
+            + ", ".join(no_checksum),
+        )
         return {}
     sign_task_payload = {
         "id": sign_task.id,
@@ -335,6 +401,7 @@ async def get_available_sign_task(
         "sign_files": bool(sign_task.sign_key.add_files_signature),
     }
     packages = []
+    no_repo = []
 
     repo_mapping = await __get_build_repos(db, sign_task.build_id)
     for src_rpm in build_src_rpms:
@@ -344,11 +411,16 @@ async def get_available_sign_task(
             debug=False,
             platform_id=build_task.platform_id,
         )
-        repo = repo_mapping[repo_unique_key]
+        repo = repo_mapping.get(repo_unique_key)
+        if repo is None:
+            no_repo.append(src_rpm.artifact.name)
+            continue
         packages.append({
             "id": src_rpm.artifact.id,
             "name": src_rpm.artifact.name,
             "cas_hash": src_rpm.artifact.cas_hash,
+            "checksum": checksums[src_rpm.artifact.id],
+            "checksum_type": "sha256",
             "arch": "src",
             "type": "rpm",
             "download_url": __get_package_url(repo.url, src_rpm.artifact.name),
@@ -366,11 +438,16 @@ async def get_available_sign_task(
             debug=debug,
             platform_id=build_task.platform_id,
         )
-        repo = repo_mapping[repo_unique_key]
+        repo = repo_mapping.get(repo_unique_key)
+        if repo is None:
+            no_repo.append(binary_rpm.artifact.name)
+            continue
         packages.append({
             "id": binary_rpm.artifact.id,
             "name": binary_rpm.artifact.name,
             "cas_hash": binary_rpm.artifact.cas_hash,
+            "checksum": checksums[binary_rpm.artifact.id],
+            "checksum_type": "sha256",
             "arch": build_task.arch,
             "type": "rpm",
             "download_url": __get_package_url(
@@ -381,6 +458,15 @@ async def get_available_sign_task(
                 build_task.platform.name if build_task.platform else None
             ),
         })
+    if no_repo:
+        # the packages cannot be downloaded by the sign node
+        await _fail_sign_task(
+            db,
+            sign_task.id,
+            "Cannot find the build repository of the packages: "
+            + ", ".join(sorted(no_repo)),
+        )
+        return {}
     sign_task_payload["packages"] = packages
     await db.flush()
     return sign_task_payload
@@ -396,6 +482,39 @@ async def get_sign_task(
         .options(selectinload(models.SignTask.sign_key))
     )
     return sign_tasks.scalars().first()
+
+
+async def accept_sign_task_report(
+    db: AsyncSession,
+    sign_task_id: int,
+) -> bool:
+    """
+    Postpones the time a sign task can be handed out again for a report
+    of it to be processed, and returns whether the report is to be
+    processed.
+
+    The processing of a report holds the task row locked, for as long as
+    the signed packages take to be added in Pulp. A sign node that gets
+    no answer in time repeats its report, which must not wait for the
+    earlier one to be processed either: a locked task is skipped and
+    the report is not processed again. A report of a task that does not
+    exist is not processed either.
+    """
+    sign_task = await db.scalar(
+        select(models.SignTask)
+        .where(models.SignTask.id == sign_task_id)
+        .with_for_update(skip_locked=True)
+    )
+    if sign_task is None:
+        logging.warning(
+            "Sign task %s is being processed or does not exist, "
+            "its report is not processed again",
+            sign_task_id,
+        )
+        return False
+    sign_task.ts = datetime.datetime.utcnow() + datetime.timedelta(hours=2)
+    await db.flush()
+    return True
 
 
 async def complete_gen_key_task(
@@ -439,6 +558,7 @@ async def complete_gen_key_task(
             pulp_client=pulp_client,
             owner_name=gen_key_task.product.owner.username,
             product_name=gen_key_task.product.name,
+            product_id=gen_key_task.product.id,
         )
         sign_key_repo = models.Repository(
             name=repo_name,
@@ -498,33 +618,149 @@ def _get_mapping_rpm_per_platform(
     }
 
 
+def _get_rpm_file_name(package: typing.Any) -> str:
+    """
+    Returns the file name of an RPM package given by its name, version,
+    release and arch, which the names of build artifacts are.
+    """
+    return (
+        f"{package.name}-{package.version}-{package.release}"
+        f".{package.arch}.rpm"
+    )
+
+
+def _check_signed_packages(
+    reported: typing.List[sign_schema.SignedRpmInfo],
+    expected: typing.Dict[int, typing.Tuple[str, str]],
+) -> typing.Tuple[
+    typing.List[sign_schema.SignedRpmInfo], typing.Optional[str]
+]:
+    """
+    Checks the packages a sign node reports as signed against the ones
+    the task covers, given as (name, arch) by artifact id.
+
+    Returns the reported packages with the name and arch of their
+    artifact, and an error message if the report does not cover exactly
+    the packages of the task.
+    """
+    reported_ids = [package.id for package in reported]
+    duplicated = sorted(
+        {pkg_id for pkg_id in reported_ids if reported_ids.count(pkg_id) > 1}
+    )
+    if duplicated:
+        return [], f"Packages reported more than once: {duplicated}"
+    unexpected = sorted(set(reported_ids) - set(expected))
+    if unexpected:
+        return [], f"Packages that are not part of the task: {unexpected}"
+    missing = sorted(set(expected) - set(reported_ids))
+    if missing:
+        return [], (
+            "Packages of the task are not reported as signed: "
+            + ", ".join(expected[pkg_id][0] for pkg_id in missing)
+        )
+    checked = []
+    for package in reported:
+        name, arch = expected[package.id]
+        if package.name != name or (
+            package.arch is not None and package.arch != arch
+        ):
+            return [], (
+                f"Package {package.id} is reported as "
+                f"{package.name} ({package.arch}), expected {name} ({arch})"
+            )
+        checked.append(package.model_copy(update={"name": name, "arch": arch}))
+    return checked, None
+
+
+def _get_unsigned_checksums(
+    artifacts: typing.List[models.BuildTaskArtifact],
+) -> typing.Set[str]:
+    """
+    Returns the sha256 checksums of the packages of an unsigned build:
+    the ones the artifacts point to in Pulp, which are handed out for
+    signing, and the ones they were built as, recorded in their meta.
+
+    The href of a noarch artifact is pointed to the package built for
+    another architecture once every architecture is built, and the
+    package it was built as stays in Pulp unsigned, with the same file
+    name. Its checksum is kept in the meta, as 'built_sha256' or, for
+    artifacts pointed to another package before that was done, as
+    'sha256'.
+    """
+    checksums = set(_get_artifacts_sha256(artifacts).values())
+    for artifact in artifacts:
+        meta = artifact.meta or {}
+        checksums.add(meta.get("sha256"))
+        checksums.add(meta.get("built_sha256"))
+    checksums.discard(None)
+    return checksums
+
+
+def _check_packages_changed(
+    reported: typing.List[sign_schema.SignedRpmInfo],
+    unsigned_checksums: typing.Set[str],
+) -> typing.Optional[str]:
+    """
+    Returns an error message if a package reported as signed has the
+    checksum of a package of the build before signing.
+
+    Signing always changes a package: the sign node replaces its
+    signature with a new one, which carries its creation time, even
+    when the package is already signed with the same key.
+    """
+    unchanged = sorted(
+        package.name
+        for package in reported
+        if package.sha256 in unsigned_checksums
+    )
+    if unchanged:
+        return (
+            "Packages reported as signed are packages of the build "
+            "before signing: " + ", ".join(unchanged)
+        )
+    return None
+
+
 async def complete_sign_task(
     sign_task_id: int,
     payload: sign_schema.SignTaskComplete,
-) -> models.SignTask:
+) -> typing.Optional[models.SignTask]:
     async def __process_single_package(
         pkg: sign_schema.SignedRpmInfo,
         pulp_db_packages: typing.Dict[str, RpmPackage],
     ) -> typing.Tuple[str, dict]:
         sha256 = None
+        file_name = None
         rpm_pkg = pulp_db_packages.get(pkg.sha256)
         if rpm_pkg:
             new_pkg_href = rpm_pkg.pulp_href
             sha256 = pkg.sha256
+            file_name = _get_rpm_file_name(rpm_pkg)
         else:
             new_pkg_href = await pulp_client.create_rpm_package(
                 pkg.name, pkg.href
             )
             if new_pkg_href:
                 package_info = await pulp_client.get_rpm_package(
-                    new_pkg_href, include_fields=["sha256"]
+                    new_pkg_href,
+                    include_fields=[
+                        "sha256",
+                        "name",
+                        "version",
+                        "release",
+                        "arch",
+                    ],
                 )
                 sha256 = package_info["sha256"]
+                file_name = _get_rpm_file_name(
+                    SimpleNamespace(**package_info)
+                )
         logging.debug("Process single package %s", pkg.id)
         return pkg.name, {
             "id": pkg.id,
             "href": new_pkg_href,
             "sha256": sha256,
+            "file_name": file_name,
             "original_sha256": pkg.sha256,
             "cas_hash": pkg.cas_hash,
         }
@@ -532,18 +768,32 @@ async def complete_sign_task(
     async def __failed_post_processing(
         task: models.SignTask,
         statistics: dict,
+        error_message: str,
     ) -> models.SignTask:
-        logging.info("Sign task %s failed", sign_task_id)
+        logging.info("Sign task %s failed: %s", sign_task_id, error_message)
         finish_time = datetime.datetime.utcnow()
         statistics["web_server_processing_time"] = int(
             (finish_time - start_time).total_seconds()
         )
         task.stats = statistics
         task.status = SignStatus.FAILED
+        task.error_message = error_message
         db.add(task)
         await db.flush()
         await db.refresh(task)
         return task
+
+    async def __already_signed() -> models.SignTask:
+        logging.error(
+            "Sign task %s: build %s is already signed",
+            sign_task_id,
+            build_id,
+        )
+        return await __failed_post_processing(
+            sign_task,
+            stats,
+            f"Build {build_id} is already signed",
+        )
 
     task_started_time = None
     if getattr(payload, "stats", None) and isinstance(payload.stats, dict):
@@ -563,15 +813,63 @@ async def complete_sign_task(
 
     logging.info("Start processing task %s", sign_task_id)
     async with open_async_session(key=get_async_db_key()) as db:
+        # The row lock, held until the report is processed, keeps two
+        # reports of the same task from both finding it in progress
+        sign_tasks = await db.execute(
+            select(models.SignTask)
+            .where(models.SignTask.id == sign_task_id)
+            .options(selectinload(models.SignTask.sign_key))
+            .with_for_update(of=models.SignTask)
+        )
+        sign_task = sign_tasks.scalars().first()
+        if not sign_task:
+            logging.error(
+                "Sign task %s does not exist, its report is ignored",
+                sign_task_id,
+            )
+            return None
+        # Only a task handed out to a sign node can be completed, once
+        if sign_task.status != SignStatus.IN_PROGRESS:
+            logging.error(
+                "Sign task %s is not in progress (status %s), "
+                "its report is ignored",
+                sign_task_id,
+                sign_task.status,
+            )
+            return sign_task
+        # The task, not the report, says which build and key are signed
+        build_id = sign_task.build_id
+        if payload.build_id != build_id:
+            logging.error(
+                "Sign task %s is for build %s, but build %s is reported",
+                sign_task_id,
+                build_id,
+                payload.build_id,
+            )
+            return await __failed_post_processing(
+                sign_task,
+                stats,
+                f"Reported build {payload.build_id} does not match "
+                f"the task build {build_id}",
+            )
         builds = await db.execute(
             select(models.Build)
-            .where(models.Build.id == payload.build_id)
+            .where(models.Build.id == build_id)
             .options(selectinload(models.Build.repos))
         )
         build = builds.scalars().first()
+        # A build is signed once: no task is created for a signed build,
+        # but tasks created while it was unsigned can still be handed out
+        # after another one signed it. Its artifacts then point to the
+        # signed packages, and the packages before signing are no longer
+        # the ones a report is checked against. The build is not locked,
+        # as the report is processed for minutes; another task of the build
+        # completed meanwhile is caught when the build is marked as signed.
+        if build.signed:
+            return await __already_signed()
         source_rpms = await db.execute(
             select(models.SourceRpm)
-            .where(models.SourceRpm.build_id == payload.build_id)
+            .where(models.SourceRpm.build_id == build_id)
             .options(
                 selectinload(models.SourceRpm.artifact).selectinload(
                     models.BuildTaskArtifact.build_task,
@@ -581,7 +879,7 @@ async def complete_sign_task(
         source_rpms = source_rpms.scalars().all()
         binary_rpms = await db.execute(
             select(models.BinaryRpm)
-            .where(models.BinaryRpm.build_id == payload.build_id)
+            .where(models.BinaryRpm.build_id == build_id)
             .options(
                 selectinload(models.BinaryRpm.artifact).selectinload(
                     models.BuildTaskArtifact.build_task,
@@ -598,53 +896,71 @@ async def complete_sign_task(
         for rpm in all_rpms:
             similar_rpms_mapping[rpm.artifact.name].append(rpm)
         modified_items = []
+        converted_packages = {}
         repo_mapping = await __get_build_repos(
-            db, payload.build_id, build=build
+            db, build_id, build=build
         )
         pulp_client = PulpClient(
             settings.pulp_host, settings.pulp_user, settings.pulp_password
         )
-        sign_failed = False
-        sign_tasks = await db.execute(
-            select(models.SignTask)
-            .where(models.SignTask.id == sign_task_id)
-            .options(selectinload(models.SignTask.sign_key))
-        )
-        sign_task = sign_tasks.scalars().first()
 
         if not payload.success:
-            sign_task.status = SignStatus.FAILED
-            sign_task.error_message = payload.error_message
-            db.add(sign_task)
-            logging.info("Sign task %s failed", sign_task_id)
-            logging.info(payload.error_message)
-            return sign_task
+            return await __failed_post_processing(
+                sign_task,
+                stats,
+                payload.error_message or "Signing failed on the sign node",
+            )
 
-        if payload.packages:
-            # Check packages sign fingerprint, if it's not matching then
-            # fast-fail the process
-            logging.debug("Check packages sign fingerprint")
-            for package in payload.packages:
-                # Check that package fingerprint matches the requested
-                if package.fingerprint != sign_task.sign_key.fingerprint:
-                    logging.error(
-                        "Package %s is signed with a wrong GPG key %s, "
-                        "expected fingerprint: %s",
-                        package.name,
-                        package.fingerprint,
-                        sign_task.sign_key.fingerprint,
-                    )
-                    sign_failed = True
-                    break
-            if sign_failed:
-                sign_task = await __failed_post_processing(sign_task, stats)
-                return sign_task
+        # Check packages sign fingerprint, if it's not matching then
+        # fast-fail the process
+        logging.debug("Check packages sign fingerprint")
+        for package in payload.packages or []:
+            # Check that package fingerprint matches the requested
+            if package.fingerprint != sign_task.sign_key.fingerprint:
+                logging.error(
+                    "Package %s is signed with a wrong GPG key %s, "
+                    "expected fingerprint: %s",
+                    package.name,
+                    package.fingerprint,
+                    sign_task.sign_key.fingerprint,
+                )
+                return await __failed_post_processing(
+                    sign_task,
+                    stats,
+                    f"Package {package.name} is signed with a wrong key "
+                    f"{package.fingerprint}",
+                )
+        # The task covers every source and binary package of the build,
+        # as handed out by get_available_sign_task; all of them must be
+        # signed, and each one is processed as the artifact it was sent as
+        expected_packages = {
+            rpm.artifact.id: (rpm.artifact.name, "src")
+            for rpm in source_rpms
+        }
+        expected_packages.update({
+            rpm.artifact.id: (rpm.artifact.name, rpm.artifact.build_task.arch)
+            for rpm in binary_rpms
+        })
+        signed_packages, error_message = _check_signed_packages(
+            payload.packages or [], expected_packages
+        )
+        if not error_message:
+            error_message = _check_packages_changed(
+                signed_packages,
+                _get_unsigned_checksums([rpm.artifact for rpm in all_rpms]),
+            )
+        if error_message:
+            logging.error("Sign task %s: %s", sign_task_id, error_message)
+            return await __failed_post_processing(
+                sign_task, stats, error_message
+            )
 
+        if signed_packages:
             # Map packages to architectures to add them into proper repositories
             package_arches_mapping = defaultdict(set)
             # Make mapping for conversion (name-href mapping)
             packages_to_convert = {}
-            for package in payload.packages:
+            for package in signed_packages:
                 package_arches_mapping[package.name].add(package.arch)
                 if package.name not in packages_to_convert:
                     packages_to_convert[package.name] = package
@@ -661,41 +977,34 @@ async def complete_sign_task(
             logging.info(
                 "Updating href and add sign key for every srpm in project"
             )
+            # check every package before changing any artifact, so that a
+            # failed task leaves the build as it was
             for pkg_name, pkg_info in converted_packages.items():
-                new_href = pkg_info["href"]
                 if not pkg_info["href"]:
-                    logging.error("Package %s href is missing", pkg_name)
-                    sign_failed = True
-                    break
-                if not pkg_info["sha256"]:
-                    logging.error(
-                        "Package %s sha256 checksum is missing", pkg_name
+                    error_message = f"Package {pkg_name} href is missing"
+                elif not pkg_info["sha256"]:
+                    error_message = (
+                        f"Package {pkg_name} sha256 checksum is missing"
                     )
-                    sign_failed = True
-                    break
-                if pkg_info["sha256"] != pkg_info["original_sha256"]:
-                    logging.error("Package %s checksum differs", pkg_name)
-                    sign_failed = True
-                    break
-
+                elif pkg_info["sha256"] != pkg_info["original_sha256"]:
+                    error_message = f"Package {pkg_name} checksum differs"
+                elif pkg_info["file_name"] != pkg_name:
+                    # the package is found by the checksum the sign node
+                    # reports, or uploaded from the file it reports,
+                    # neither of which may point the artifact to another
+                    # package
+                    error_message = (
+                        f"Package {pkg_name} is reported as package "
+                        f"{pkg_info['file_name']}"
+                    )
+                else:
+                    continue
+                logging.error("Sign task %s: %s", sign_task_id, error_message)
+                return await __failed_post_processing(
+                    sign_task, stats, error_message
+                )
+            for pkg_name, pkg_info in converted_packages.items():
                 debug = is_debuginfo_rpm(pkg_name)
-
-                for db_pkg in similar_rpms_mapping.get(pkg_name, []):
-                    # we should update href and add sign key
-                    # for every srpm in project
-                    db_sprms = srpms_mapping.get(db_pkg.artifact.href, [])
-                    for db_sprm in db_sprms:
-                        db_sprm.href = new_href
-                        db_sprm.sign_key = sign_task.sign_key
-                        db_sprm.cas_hash = pkg_info["cas_hash"]
-                        modified_items.append(db_sprm)
-
-                    db_pkg.artifact.href = new_href
-                    db_pkg.artifact.sign_key = sign_task.sign_key
-                    db_pkg.artifact.cas_hash = pkg_info["cas_hash"]
-                    modified_items.append(db_pkg)
-                    modified_items.append(db_pkg.artifact)
-
                 for arch in package_arches_mapping.get(pkg_name, []):
                     repo_unique_key = RepoUniqueKey(
                         arch=arch,
@@ -703,11 +1012,15 @@ async def complete_sign_task(
                         platform_id=rpms_per_platforms_mapping[pkg_name],
                     )
                     repo = repo_mapping[repo_unique_key]
-                    packages_to_add[repo.pulp_href].append(new_href)
+                    packages_to_add[repo.pulp_href].append(pkg_info["href"])
 
-            if sign_failed:
-                sign_task = await __failed_post_processing(sign_task, stats)
-                return sign_task
+            # The packages were uploaded for minutes: the build is checked
+            # again before its repositories are changed, so that a task that
+            # lost to another one of the build mostly leaves them alone
+            if await db.scalar(
+                select(models.Build.signed).where(models.Build.id == build_id)
+            ):
+                return await __already_signed()
             logging.info("Start modify repository for task %s", sign_task_id)
             await asyncio.gather(*(
                 pulp_client.modify_repository(repo_href, add=packages)
@@ -715,12 +1028,47 @@ async def complete_sign_task(
             ))
             logging.info("Finish modify repository for task %s", sign_task_id)
 
-        if payload.success and not sign_failed:
-            sign_task.status = SignStatus.COMPLETED
-            build.signed = True
-        else:
-            sign_task.status = SignStatus.FAILED
-            build.signed = False
+        # The artifacts are changed and the build is marked as signed in a
+        # savepoint, with no Pulp call left, so that the build row is locked
+        # only until the commit. The artifacts are written before the build,
+        # in the order the completion of a build task writes them. If another
+        # task of the build marked it as signed meanwhile, the build is not
+        # updated, and the artifacts are left as that task wrote them.
+        savepoint = await db.begin_nested()
+        for pkg_name, pkg_info in converted_packages.items():
+            new_href = pkg_info["href"]
+            for db_pkg in similar_rpms_mapping.get(pkg_name, []):
+                # we should update href and add sign key
+                # for every srpm in project
+                db_sprms = srpms_mapping.get(db_pkg.artifact.href, [])
+                for db_sprm in db_sprms:
+                    db_sprm.href = new_href
+                    db_sprm.sign_key = sign_task.sign_key
+                    db_sprm.cas_hash = pkg_info["cas_hash"]
+                    modified_items.append(db_sprm)
+
+                db_pkg.artifact.href = new_href
+                db_pkg.artifact.sign_key = sign_task.sign_key
+                db_pkg.artifact.cas_hash = pkg_info["cas_hash"]
+                modified_items.append(db_pkg)
+                modified_items.append(db_pkg.artifact)
+        db.add_all(modified_items)
+        await db.flush()
+        marked = await db.execute(
+            update(models.Build)
+            .where(
+                models.Build.id == build_id,
+                models.Build.signed.is_not(True),
+            )
+            .values(signed=True)
+            .execution_options(synchronize_session=False)
+        )
+        if marked.rowcount != 1:
+            await savepoint.rollback()
+            return await __already_signed()
+        await savepoint.commit()
+
+        sign_task.status = SignStatus.COMPLETED
         sign_task.log_href = payload.log_href
         sign_task.error_message = payload.error_message
 
@@ -733,9 +1081,6 @@ async def complete_sign_task(
         sign_task.finished_at = datetime.datetime.utcnow()
 
         db.add(sign_task)
-        db.add(build)
-        if modified_items:
-            db.add_all(modified_items)
         logging.info("Sign task %s is finished", sign_task_id)
         return sign_task
 

@@ -1,4 +1,3 @@
-import datetime
 import json
 import typing
 import uuid
@@ -74,12 +73,12 @@ async def complete_sign_task(
     payload: sign_schema.SignTaskComplete,
     db: AsyncSession = Depends(AsyncSessionDependency(key=get_async_db_key())),
 ):
-    task = await sign_task.get_sign_task(db, sign_task_id)
-    task.ts = datetime.datetime.utcnow() + datetime.timedelta(hours=2)
-    await db.flush()
-    dramatiq.sign_task.complete_sign_task.send(
-        sign_task_id, payload.model_dump()
-    )
+    # A report of a task whose report is being processed is answered
+    # without waiting for it, and without being processed again
+    if await sign_task.accept_sign_task_report(db, sign_task_id):
+        dramatiq.sign_task.complete_sign_task.send(
+            sign_task_id, payload.model_dump()
+        )
     return {'success': True}
 
 
