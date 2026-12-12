@@ -319,7 +319,9 @@ class TestSignTaskDispatch:
         The old query read the task without a lock and then updated it
         unconditionally, so both nodes could walk away with the same one.
         Each session sees only its own uncommitted claim, which is what makes
-        the two IN_PROGRESS sets comparable here.
+        the two sets of claimed tasks comparable here. The build has no
+        packages, so a claimed task is failed rather than left in progress;
+        either way it is no longer idle.
         """
         keyid, task_ids = idle_sign_tasks
         async with session_factory() as first, session_factory() as second:
@@ -346,7 +348,7 @@ class TestSignTaskDispatch:
                             select(models.SignTask.id).where(
                                 models.SignTask.id.in_(task_ids),
                                 models.SignTask.status
-                                == SignStatus.IN_PROGRESS,
+                                != SignStatus.IDLE,
                             )
                         )
                     )

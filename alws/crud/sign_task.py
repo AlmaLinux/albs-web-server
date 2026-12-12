@@ -41,8 +41,8 @@ def _get_artifacts_sha256(
 ) -> typing.Dict[int, typing.Optional[str]]:
     """
     Returns the sha256 checksum of every artifact, by artifact id,
-    or None for an artifact whose package or package file is not found
-    in Pulp.
+    or None for an artifact without an href or whose package or package
+    file is not found in Pulp.
 
     The checksum is looked up in Pulp by the artifact's current href.
     The checksum recorded in the artifact meta when the build finished
@@ -50,9 +50,8 @@ def _get_artifacts_sha256(
     package built for another architecture, which can differ from the
     one the meta was recorded for.
     """
-    if not artifacts:
-        return {}
-    pulp_info = get_rpm_packages_info(artifacts)
+    with_href = [artifact for artifact in artifacts if artifact.href]
+    pulp_info = get_rpm_packages_info(with_href) if with_href else {}
     return {
         artifact.id: pulp_info.get(artifact.href, {}).get("sha256")
         for artifact in artifacts
@@ -357,6 +356,9 @@ async def get_available_sign_task(
     )
     build_src_rpms = build_src_rpms.scalars().all()
     if not build_src_rpms:
+        await _fail_sign_task(
+            db, sign_task.id, "The build has no source packages to sign"
+        )
         return {}
     build_binary_rpms = await db.execute(
         select(models.BinaryRpm)
@@ -369,6 +371,9 @@ async def get_available_sign_task(
     )
     build_binary_rpms = build_binary_rpms.scalars().all()
     if not build_binary_rpms:
+        await _fail_sign_task(
+            db, sign_task.id, "The build has no binary packages to sign"
+        )
         return {}
     checksums = _get_artifacts_sha256([
         rpm.artifact for rpm in (*build_src_rpms, *build_binary_rpms)

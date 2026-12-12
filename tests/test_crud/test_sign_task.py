@@ -396,6 +396,102 @@ class TestGetAvailableSignTask:
         binary = multi_platform_sign_task["artifacts"][1]
         assert binary.name in sign_task.error_message
 
+    @pytest.mark.parametrize(
+        "removed, error",
+        [
+            ((models.BinaryRpm,), "no binary packages"),
+            ((models.BinaryRpm, models.SourceRpm), "no source packages"),
+        ],
+    )
+    async def test_task_without_packages_fails(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        pulp_checksums,
+        removed,
+        error,
+    ):
+        """
+        A task for a build without packages to sign fails instead of
+        being left in progress with nothing handed out.
+        """
+        sign_key = multi_platform_sign_task["sign_key"]
+        sign_task = multi_platform_sign_task["sign_task"]
+        build = multi_platform_sign_task["build"]
+        for model in removed:
+            await async_session.execute(
+                delete(model).where(model.build_id == build.id)
+            )
+        await async_session.commit()
+
+        payload = await get_available_sign_task(
+            async_session, [sign_key.keyid]
+        )
+
+        assert payload == {}
+        await async_session.refresh(sign_task)
+        assert sign_task.status == SignStatus.FAILED
+        assert error in sign_task.error_message
+
+    async def test_task_with_artifact_without_href_fails(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        monkeypatch,
+    ):
+        """
+        An artifact without an href fails its task instead of keeping the
+        task, and every task after it, from being handed out.
+        """
+        sign_key = multi_platform_sign_task["sign_key"]
+        sign_task = multi_platform_sign_task["sign_task"]
+        artifacts = multi_platform_sign_task["artifacts"]
+        for artifact in artifacts:
+            artifact.href = (
+                f"/pulp/api/v3/content/rpm/packages/{uuid.uuid4()}/"
+            )
+        missing = artifacts[0]
+        missing.href = ""
+        await async_session.commit()
+
+        def get_rpm_packages_by_ids(pkg_ids, pkg_fields):
+            return {
+                artifact.href: SimpleNamespace(
+                    pulp_href=artifact.href,
+                    name="test-package",
+                    epoch="0",
+                    version="1.0",
+                    release="1",
+                    arch="x86_64",
+                    rpm_sourcerpm=None,
+                    content=SimpleNamespace(
+                        core_contentartifact=[
+                            SimpleNamespace(
+                                artifact=SimpleNamespace(
+                                    sha256=f"{artifact.id:064x}"
+                                )
+                            )
+                        ]
+                    ),
+                )
+                for artifact in artifacts
+                if artifact.href
+            }
+
+        monkeypatch.setattr(
+            "alws.utils.rpm_package.get_rpm_packages_by_ids",
+            get_rpm_packages_by_ids,
+        )
+
+        payload = await get_available_sign_task(
+            async_session, [sign_key.keyid]
+        )
+
+        assert payload == {}
+        await async_session.refresh(sign_task)
+        assert sign_task.status == SignStatus.FAILED
+        assert missing.name in sign_task.error_message
+
 
 def _signed_packages(artifacts, fingerprint):
     return [
