@@ -1,15 +1,23 @@
+import datetime
 from contextlib import nullcontext as does_not_raise
 
 import pytest
+from pydantic import ValidationError
 
 from alws.models import NewErrataPackage
+from alws.schemas.errata_schema import BaseErrataRecord
 from alws.utils.errata import (
+    ERRATUM_ID_MAX_LENGTH,
     debrand_affected_cpe_list,
     debrand_comment,
     debrand_description_and_title,
     debrand_id,
     debrand_reference,
+    dump_errata_to_html,
+    errata_page_file_name,
+    generate_errata_page,
     is_errata_package_matched,
+    render_copyright,
 )
 
 
@@ -404,3 +412,203 @@ def test_is_errata_package_matched(package, expected):
         arch="x86_64",
     )
     assert is_errata_package_matched(errata_package, package) is expected
+
+
+@pytest.mark.parametrize(
+    "copyright, expected",
+    [
+        pytest.param(
+            "Copyright {{ year }} AlmaLinux OS",
+            "Copyright {year} AlmaLinux OS",
+            id="year",
+        ),
+        pytest.param(
+            "Copyright {{year}} AlmaLinux OS",
+            "Copyright {year} AlmaLinux OS",
+            id="year_no_spaces",
+        ),
+        pytest.param(
+            "Copyright AlmaLinux OS",
+            "Copyright AlmaLinux OS",
+            id="no_placeholder",
+        ),
+        pytest.param(
+            "Copyright {{ ''.__class__ }} {% for x in y %}{% endfor %}",
+            "Copyright {{ ''.__class__ }} {% for x in y %}{% endfor %}",
+            id="not_a_template",
+        ),
+    ],
+)
+def test_render_copyright(copyright: str, expected: str):
+    year = str(datetime.datetime.utcnow().year)
+    assert render_copyright(copyright) == expected.replace("{year}", year)
+
+
+def make_erratum(updateinfo_id: str = "ALSA-2024:0001", **overrides) -> dict:
+    record = {
+        "updateinfo_id": updateinfo_id,
+        "title": "foo security update",
+        "type": "security",
+        "severity": "Moderate",
+        "description": "Fixes CVE-2024-0001",
+        "issued_date": datetime.datetime(2024, 1, 2),
+        "updated_date": datetime.datetime(2024, 1, 3),
+        "references": [
+            {
+                "href": "https://errata.almalinux.org/8/ALSA-2024-0001.html",
+                "type": "self",
+                "id": updateinfo_id,
+                "title": updateinfo_id,
+            }
+        ],
+        "pkglist": {
+            "name": "AlmaLinux-8",
+            "shortname": "AlmaLinux-8",
+            "packages": [
+                {"arch": "x86_64", "filename": "foo.rpm", "sum": "bb"},
+            ],
+        },
+    }
+    record.update(overrides)
+    return record
+
+
+class TestErrataPage:
+    def test_errata_text_is_escaped(self):
+        page = dump_errata_to_html(
+            make_erratum(
+                title="<b>foo</b> update",
+                description="Fixes <script>alert(1)</script>",
+            )
+        )
+        assert "<script>alert(1)</script>" not in page
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+        assert "&lt;b&gt;foo&lt;/b&gt; update" in page
+        # The markup of the template itself is kept
+        assert '<script src="../assets/jquery.js"' in page
+        assert "<strong>Description:</strong>" in page
+
+    def test_only_http_references_are_linked(self):
+        references = [
+            {
+                "href": "https://access.redhat.com/errata/RHSA-2024:0001",
+                "type": "rhsa",
+                "id": "RHSA-2024:0001",
+                "title": "RHSA-2024:0001",
+            },
+            {
+                "href": "javascript:alert(1)",
+                "type": "cve",
+                "id": "CVE-2024-0001",
+                "title": "CVE-2024-0001",
+            },
+            {
+                "href": " JavaScript:alert(2)",
+                "type": "cve",
+                "id": "CVE-2024-0002",
+                "title": "CVE-2024-0002",
+            },
+            {
+                "href": "http://example.com/a\"onclick=\"x",
+                "type": "bugzilla",
+                "id": "1",
+                "title": "1",
+            },
+        ]
+        page = dump_errata_to_html(make_erratum(references=references))
+        assert (
+            '<a href="https://access.redhat.com/errata/RHSA-2024:0001">'
+            in page
+        )
+        assert "javascript:" not in page.lower()
+        assert "CVE-2024-0001" in page
+        assert "CVE-2024-0002" in page
+        assert '"onclick="' not in page
+        assert "http://example.com/a&#34;onclick=&#34;x" in page
+
+
+@pytest.mark.parametrize(
+    "updateinfo_id, file_name",
+    [
+        ("ALSA-2024:1234", "ALSA-2024-1234.html"),
+        ("ALBA-2024:A001", "ALBA-2024-A001.html"),
+        ("ALEA-2026:107608", "ALEA-2026-107608.html"),
+    ],
+)
+def test_errata_page_file_name(updateinfo_id: str, file_name: str):
+    assert errata_page_file_name(make_erratum(updateinfo_id)) == file_name
+
+
+@pytest.mark.parametrize(
+    "updateinfo_id",
+    [
+        "../ALSA-2024:1234",
+        "ALSA-2024:1234/../../x",
+        "/tmp/ALSA-2024:1234",
+        "..",
+        "ALSA-2024:1234\\..\\x",
+        "",
+    ],
+)
+def test_errata_page_outside_errata_dir_is_rejected(tmp_path, updateinfo_id):
+    errata_dir = tmp_path / "html"
+    errata_dir.mkdir()
+    with pytest.raises(ValueError):
+        generate_errata_page(make_erratum(updateinfo_id), str(errata_dir))
+    assert [p for p in tmp_path.rglob("*") if p != errata_dir] == []
+
+
+def make_errata_record_payload(errata_id: str) -> dict:
+    return {
+        "id": errata_id,
+        "platform_id": 1,
+        "issued_date": "2024-01-02",
+        "updated_date": "2024-01-03",
+        "title": "foo security update",
+        "description": "Fixes CVE-2024-0001",
+        "severity": "moderate",
+        "references": [],
+        "packages": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "errata_id",
+    [
+        "ALSA-2024:1234",
+        "RHSA-2022:7822",
+        "ALBA-2024:A001",
+        "ALSA-2099:A",
+        "ALEA-2026:107608",
+        pytest.param(
+            "ALSA-2024:" + "1" * (ERRATUM_ID_MAX_LENGTH - len("ALSA-2024:")),
+            id="max_length",
+        ),
+    ],
+)
+def test_errata_record_id_is_accepted(errata_id: str):
+    assert BaseErrataRecord(**make_errata_record_payload(errata_id)).id == (
+        errata_id
+    )
+
+
+@pytest.mark.parametrize(
+    "errata_id",
+    [
+        "../ALSA-2024:1234",
+        "ALSA-2024:1234/../../x",
+        "/tmp/ALSA-2024:1234",
+        "..",
+        "ALSA-2024:1234\\..\\x",
+        "",
+        pytest.param(
+            "ALSA-2024:"
+            + "1" * (ERRATUM_ID_MAX_LENGTH + 1 - len("ALSA-2024:")),
+            id="max_length_exceeded",
+        ),
+        pytest.param("ALSA-2024:" + "1" * 300, id="too_long_for_file_name"),
+    ],
+)
+def test_errata_record_id_is_rejected(errata_id: str):
+    with pytest.raises(ValidationError, match="Invalid erratum id"):
+        BaseErrataRecord(**make_errata_record_payload(errata_id))

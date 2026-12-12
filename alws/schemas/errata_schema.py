@@ -1,10 +1,19 @@
 import datetime
 import re
-from typing import Any, List, Optional
+from typing import Annotated, Any, List, Optional
 
-from pydantic import BaseModel, computed_field, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    computed_field,
+    field_validator,
+)
 
 from alws.constants import ErrataPackageStatus, ErrataReleaseStatus
+from alws.utils.errata import check_erratum_id
+
+# The id of a new erratum: pages and OSV files are named after it
+ErratumId = Annotated[str, AfterValidator(check_erratum_id)]
 
 
 class BaseErrataCVE(BaseModel):
@@ -76,7 +85,7 @@ class ErrataPackage(BaseErrataPackage):
 
 
 class BaseErrataRecord(BaseModel):
-    id: str
+    id: ErratumId
     # TODO: freezed is no longer in use, see the note in models.py
     # Needs to be removed as part of BS-376
     freezed: Optional[bool] = False
@@ -110,6 +119,8 @@ class BaseErrataRecord(BaseModel):
 
 
 class ErrataRecord(BaseErrataRecord):
+    # Records already stored are returned as they are
+    id: str
     references: List[ErrataReference]
     packages: List[ErrataPackage]
     title: Optional[str] = None

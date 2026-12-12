@@ -24,7 +24,8 @@ from alws.errors import DataNotFoundError, PermissionDenied, ProductError
 from alws.models import Build, Product, Repository, Team, UserRole
 from alws.perms import actions
 from alws.perms.authorization import can_perform
-from alws.schemas.product_schema import ProductCreate, Platform
+from alws.perms.enforcement import deny
+from alws.schemas.product_schema import Platform, ProductCreate
 from alws.schemas.team_schema import TeamCreate
 from alws.utils.copr import create_product_repo, create_product_sign_key_repo
 from alws.utils.pulp_client import PulpClient
@@ -385,6 +386,8 @@ async def modify_product(
     modification: str,
 ):
     db_product = await get_products(db, product_name=product)
+    if not db_product:
+        raise DataNotFoundError(f"Product={product} doesn't exist")
     db_user = await get_user(db, user_id=user_id)
     if not db_user:
         raise DataNotFoundError(f"User={user_id} doesn't exist")
@@ -406,27 +409,27 @@ async def modify_product(
             selectinload(models.Build.tasks).selectinload(
                 models.BuildTask.platform
             ),
-        ),
-    )
-
-    db_build = await db.execute(
-        select(models.Build)
-        .where(
-            models.Build.id == build_id,
-        )
-        .options(
-            selectinload(models.Build.repos),
-            selectinload(models.Build.tasks).selectinload(
-                models.BuildTask.rpm_modules
-            ),
-            selectinload(models.Build.tasks).selectinload(
-                models.BuildTask.platform
-            ),
+            selectinload(models.Build.team)
+            .selectinload(models.Team.roles)
+            .selectinload(models.UserRole.actions),
+            selectinload(models.Build.owner)
+            .selectinload(models.User.roles)
+            .selectinload(models.UserRole.actions),
         ),
     )
     db_build = db_build.scalars().first()
+    if not db_build:
+        raise DataNotFoundError(f"Build={build_id} doesn't exist")
 
     if modification == 'add':
+        # Adding a build to a product releases its packages to the product
+        # repositories, so it takes the same right on the build as releasing
+        if not can_perform(db_build, db_user, actions.ReleaseBuild.name):
+            deny(
+                f'User has no permissions to release the build {build_id}',
+                check='product:add_build',
+                user_id=user_id,
+            )
         if db_build in db_product.builds:
             error_msg = f"Can't add build {build_id} to {product} as it's already part of the product"
             raise ProductError(error_msg)

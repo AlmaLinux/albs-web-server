@@ -14,6 +14,7 @@ from alws.crud import products, sign_task
 from alws.crud.teams import get_teams
 from alws.crud.user import get_user
 from alws.dependencies import get_async_db_key
+from alws.errors import DataNotFoundError, PermissionDenied
 from alws.models import User
 from alws.perms import actions
 from alws.perms.authorization import can_perform
@@ -124,6 +125,8 @@ async def add_to_product(
             success=True,
             message=f"Build {build_id} is being added to product {product}",
         )
+    except (DataNotFoundError, PermissionDenied):
+        raise
     except Exception as exc:
         raise HTTPException(
             detail=str(exc),
@@ -149,6 +152,8 @@ async def remove_from_product(
                 f"Build {build_id} is being removed from product {product}"
             ),
         )
+    except (DataNotFoundError, PermissionDenied):
+        raise
     except Exception as exc:
         raise HTTPException(
             detail=str(exc),
