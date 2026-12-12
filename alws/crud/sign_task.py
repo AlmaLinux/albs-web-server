@@ -783,6 +783,18 @@ async def complete_sign_task(
         await db.refresh(task)
         return task
 
+    async def __already_signed() -> models.SignTask:
+        logging.error(
+            "Sign task %s: build %s is already signed",
+            sign_task_id,
+            build_id,
+        )
+        return await __failed_post_processing(
+            sign_task,
+            stats,
+            f"Build {build_id} is already signed",
+        )
+
     task_started_time = None
     if getattr(payload, "stats", None) and isinstance(payload.stats, dict):
         task_started_time = payload.stats.pop("sign_task_start_time", None)
@@ -850,18 +862,11 @@ async def complete_sign_task(
         # but tasks created while it was unsigned can still be handed out
         # after another one signed it. Its artifacts then point to the
         # signed packages, and the packages before signing are no longer
-        # the ones a report is checked against.
+        # the ones a report is checked against. The build is not locked,
+        # as the report is processed for minutes; another task of the build
+        # completed meanwhile is caught when the build is marked as signed.
         if build.signed:
-            logging.error(
-                "Sign task %s: build %s is already signed",
-                sign_task_id,
-                build_id,
-            )
-            return await __failed_post_processing(
-                sign_task,
-                stats,
-                f"Build {build_id} is already signed",
-            )
+            return await __already_signed()
         source_rpms = await db.execute(
             select(models.SourceRpm)
             .where(models.SourceRpm.build_id == build_id)
@@ -891,6 +896,7 @@ async def complete_sign_task(
         for rpm in all_rpms:
             similar_rpms_mapping[rpm.artifact.name].append(rpm)
         modified_items = []
+        converted_packages = {}
         repo_mapping = await __get_build_repos(
             db, build_id, build=build
         )
@@ -998,25 +1004,7 @@ async def complete_sign_task(
                     sign_task, stats, error_message
                 )
             for pkg_name, pkg_info in converted_packages.items():
-                new_href = pkg_info["href"]
                 debug = is_debuginfo_rpm(pkg_name)
-
-                for db_pkg in similar_rpms_mapping.get(pkg_name, []):
-                    # we should update href and add sign key
-                    # for every srpm in project
-                    db_sprms = srpms_mapping.get(db_pkg.artifact.href, [])
-                    for db_sprm in db_sprms:
-                        db_sprm.href = new_href
-                        db_sprm.sign_key = sign_task.sign_key
-                        db_sprm.cas_hash = pkg_info["cas_hash"]
-                        modified_items.append(db_sprm)
-
-                    db_pkg.artifact.href = new_href
-                    db_pkg.artifact.sign_key = sign_task.sign_key
-                    db_pkg.artifact.cas_hash = pkg_info["cas_hash"]
-                    modified_items.append(db_pkg)
-                    modified_items.append(db_pkg.artifact)
-
                 for arch in package_arches_mapping.get(pkg_name, []):
                     repo_unique_key = RepoUniqueKey(
                         arch=arch,
@@ -1024,8 +1012,15 @@ async def complete_sign_task(
                         platform_id=rpms_per_platforms_mapping[pkg_name],
                     )
                     repo = repo_mapping[repo_unique_key]
-                    packages_to_add[repo.pulp_href].append(new_href)
+                    packages_to_add[repo.pulp_href].append(pkg_info["href"])
 
+            # The packages were uploaded for minutes: the build is checked
+            # again before its repositories are changed, so that a task that
+            # lost to another one of the build mostly leaves them alone
+            if await db.scalar(
+                select(models.Build.signed).where(models.Build.id == build_id)
+            ):
+                return await __already_signed()
             logging.info("Start modify repository for task %s", sign_task_id)
             await asyncio.gather(*(
                 pulp_client.modify_repository(repo_href, add=packages)
@@ -1033,8 +1028,47 @@ async def complete_sign_task(
             ))
             logging.info("Finish modify repository for task %s", sign_task_id)
 
+        # The artifacts are changed and the build is marked as signed in a
+        # savepoint, with no Pulp call left, so that the build row is locked
+        # only until the commit. The artifacts are written before the build,
+        # in the order the completion of a build task writes them. If another
+        # task of the build marked it as signed meanwhile, the build is not
+        # updated, and the artifacts are left as that task wrote them.
+        savepoint = await db.begin_nested()
+        for pkg_name, pkg_info in converted_packages.items():
+            new_href = pkg_info["href"]
+            for db_pkg in similar_rpms_mapping.get(pkg_name, []):
+                # we should update href and add sign key
+                # for every srpm in project
+                db_sprms = srpms_mapping.get(db_pkg.artifact.href, [])
+                for db_sprm in db_sprms:
+                    db_sprm.href = new_href
+                    db_sprm.sign_key = sign_task.sign_key
+                    db_sprm.cas_hash = pkg_info["cas_hash"]
+                    modified_items.append(db_sprm)
+
+                db_pkg.artifact.href = new_href
+                db_pkg.artifact.sign_key = sign_task.sign_key
+                db_pkg.artifact.cas_hash = pkg_info["cas_hash"]
+                modified_items.append(db_pkg)
+                modified_items.append(db_pkg.artifact)
+        db.add_all(modified_items)
+        await db.flush()
+        marked = await db.execute(
+            update(models.Build)
+            .where(
+                models.Build.id == build_id,
+                models.Build.signed.is_not(True),
+            )
+            .values(signed=True)
+            .execution_options(synchronize_session=False)
+        )
+        if marked.rowcount != 1:
+            await savepoint.rollback()
+            return await __already_signed()
+        await savepoint.commit()
+
         sign_task.status = SignStatus.COMPLETED
-        build.signed = True
         sign_task.log_href = payload.log_href
         sign_task.error_message = payload.error_message
 
@@ -1047,9 +1081,6 @@ async def complete_sign_task(
         sign_task.finished_at = datetime.datetime.utcnow()
 
         db.add(sign_task)
-        db.add(build)
-        if modified_items:
-            db.add_all(modified_items)
         logging.info("Sign task %s is finished", sign_task_id)
         return sign_task
 

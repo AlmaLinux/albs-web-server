@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import dramatiq, models
 from alws.constants import SignStatus
+from alws.crud import sign_task as sign_task_crud
 from alws.crud.sign_task import (
     complete_sign_task,
     get_available_sign_task,
@@ -494,6 +495,18 @@ class TestGetAvailableSignTask:
         await async_session.refresh(sign_task)
         assert sign_task.status == SignStatus.FAILED
         assert missing.name in sign_task.error_message
+
+
+async def _sign_build_elsewhere(build_id: int):
+    """Another task of the build signs it, in a transaction of its own."""
+    async with open_async_session(key="async") as other_db:
+        # fails instead of waiting for a lock the report may hold
+        await other_db.execute(text("SET LOCAL lock_timeout = '5s'"))
+        await other_db.execute(
+            update(models.Build)
+            .where(models.Build.id == build_id)
+            .values(signed=True)
+        )
 
 
 def _signed_packages(artifacts, fingerprint):
@@ -1037,6 +1050,110 @@ class TestCompleteSignTask:
             )
         )
         assert error_message == "Earlier report"
+
+    async def test_build_signed_by_another_task_meanwhile(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        monkeypatch,
+    ):
+        """
+        Another task of the build signs it after the report found it
+        unsigned: the report fails and leaves the artifacts alone.
+        """
+        data = multi_platform_sign_task
+        build_id = data["build"].id
+        packages = _signed_packages(
+            data["artifacts"], data["sign_key"].fingerprint
+        )
+        self._found_in_pulp(monkeypatch, packages)
+
+        async def signed_by_another_task(*args, **kwargs):
+            await _sign_build_elsewhere(build_id)
+
+        pulp_client = SimpleNamespace(
+            modify_repository=AsyncMock(side_effect=signed_by_another_task),
+        )
+        monkeypatch.setattr(
+            "alws.crud.sign_task.PulpClient", lambda *args: pulp_client
+        )
+        payload = SignTaskComplete(
+            build_id=build_id,
+            success=True,
+            packages=packages,
+        )
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        pulp_client.modify_repository.assert_awaited()
+        sign_task = await async_session.scalar(
+            select(models.SignTask)
+            .where(models.SignTask.id == data["sign_task"].id)
+            .execution_options(populate_existing=True)
+        )
+        await self._assert_lost_to_another_task(async_session, data)
+
+    async def test_build_signed_by_another_task_during_upload(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+        monkeypatch,
+    ):
+        """
+        Another task of the build signs it while the packages of the report
+        are processed: the report fails before the build repositories are
+        changed.
+        """
+        data = multi_platform_sign_task
+        build_id = data["build"].id
+        packages = _signed_packages(
+            data["artifacts"], data["sign_key"].fingerprint
+        )
+        self._found_in_pulp(monkeypatch, packages)
+        get_build_repos = sign_task_crud.__dict__["__get_build_repos"]
+
+        async def signed_by_another_task(*args, **kwargs):
+            await _sign_build_elsewhere(build_id)
+            return await get_build_repos(*args, **kwargs)
+
+        monkeypatch.setitem(
+            sign_task_crud.__dict__,
+            "__get_build_repos",
+            signed_by_another_task,
+        )
+        pulp_client = SimpleNamespace(modify_repository=AsyncMock())
+        monkeypatch.setattr(
+            "alws.crud.sign_task.PulpClient", lambda *args: pulp_client
+        )
+        payload = SignTaskComplete(
+            build_id=build_id,
+            success=True,
+            packages=packages,
+        )
+
+        await complete_sign_task(data["sign_task"].id, payload)
+
+        pulp_client.modify_repository.assert_not_awaited()
+        await self._assert_lost_to_another_task(async_session, data)
+
+    @staticmethod
+    async def _assert_lost_to_another_task(async_session, data):
+        build_id = data["build"].id
+        sign_task = await async_session.scalar(
+            select(models.SignTask)
+            .where(models.SignTask.id == data["sign_task"].id)
+            .execution_options(populate_existing=True)
+        )
+        assert sign_task.status == SignStatus.FAILED
+        assert sign_task.error_message == f"Build {build_id} is already signed"
+        for artifact in data["artifacts"]:
+            artifact = await async_session.scalar(
+                select(models.BuildTaskArtifact)
+                .where(models.BuildTaskArtifact.id == artifact.id)
+                .execution_options(populate_existing=True)
+            )
+            assert artifact.sign_key_id is None
+            assert artifact.href.startswith("test-")
 
     async def test_concurrent_report_waits_for_the_first_one(
         self,
