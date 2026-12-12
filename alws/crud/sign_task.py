@@ -5,6 +5,7 @@ import typing
 import urllib.parse
 from collections import defaultdict
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from fastapi_sqla import open_async_session
 from sqlalchemy import or_, update, and_
@@ -617,6 +618,17 @@ def _get_mapping_rpm_per_platform(
     }
 
 
+def _get_rpm_file_name(package: typing.Any) -> str:
+    """
+    Returns the file name of an RPM package given by its name, version,
+    release and arch, which the names of build artifacts are.
+    """
+    return (
+        f"{package.name}-{package.version}-{package.release}"
+        f".{package.arch}.rpm"
+    )
+
+
 def _check_signed_packages(
     reported: typing.List[sign_schema.SignedRpmInfo],
     expected: typing.Dict[int, typing.Tuple[str, str]],
@@ -669,24 +681,37 @@ async def complete_sign_task(
         pulp_db_packages: typing.Dict[str, RpmPackage],
     ) -> typing.Tuple[str, dict]:
         sha256 = None
+        file_name = None
         rpm_pkg = pulp_db_packages.get(pkg.sha256)
         if rpm_pkg:
             new_pkg_href = rpm_pkg.pulp_href
             sha256 = pkg.sha256
+            file_name = _get_rpm_file_name(rpm_pkg)
         else:
             new_pkg_href = await pulp_client.create_rpm_package(
                 pkg.name, pkg.href
             )
             if new_pkg_href:
                 package_info = await pulp_client.get_rpm_package(
-                    new_pkg_href, include_fields=["sha256"]
+                    new_pkg_href,
+                    include_fields=[
+                        "sha256",
+                        "name",
+                        "version",
+                        "release",
+                        "arch",
+                    ],
                 )
                 sha256 = package_info["sha256"]
+                file_name = _get_rpm_file_name(
+                    SimpleNamespace(**package_info)
+                )
         logging.debug("Process single package %s", pkg.id)
         return pkg.name, {
             "id": pkg.id,
             "href": new_pkg_href,
             "sha256": sha256,
+            "file_name": file_name,
             "original_sha256": pkg.sha256,
             "cas_hash": pkg.cas_hash,
         }
@@ -887,6 +912,15 @@ async def complete_sign_task(
                     )
                 elif pkg_info["sha256"] != pkg_info["original_sha256"]:
                     error_message = f"Package {pkg_name} checksum differs"
+                elif pkg_info["file_name"] != pkg_name:
+                    # the package is found by the checksum the sign node
+                    # reports, or uploaded from the file it reports,
+                    # neither of which may point the artifact to another
+                    # package
+                    error_message = (
+                        f"Package {pkg_name} is reported as package "
+                        f"{pkg_info['file_name']}"
+                    )
                 else:
                     continue
                 logging.error("Sign task %s: %s", sign_task_id, error_message)
