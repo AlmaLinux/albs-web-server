@@ -1,9 +1,11 @@
+import asyncio
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import delete, select
+from fastapi_sqla import open_async_session
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import models
@@ -753,6 +755,68 @@ class TestCompleteSignTask:
             )
         )
         assert error_message == "Earlier report"
+
+    async def test_concurrent_report_waits_for_the_first_one(
+        self,
+        async_session: AsyncSession,
+        multi_platform_sign_task,
+    ):
+        """
+        A report of a task whose earlier report is still being processed
+        waits for it, and is then ignored as the task is no longer in
+        progress.
+        """
+        data = multi_platform_sign_task
+        sign_task_id = data["sign_task"].id
+        # the earlier report holds the task
+        await async_session.execute(
+            select(models.SignTask)
+            .where(models.SignTask.id == sign_task_id)
+            .with_for_update()
+        )
+        payload = SignTaskComplete(
+            build_id=data["build"].id,
+            success=False,
+            error_message="Second report",
+        )
+        second_report = asyncio.create_task(
+            complete_sign_task(sign_task_id, payload)
+        )
+        try:
+            # wait until the second report is held up by the earlier one
+            for _ in range(100):
+                async with open_async_session(key="async") as other_db:
+                    waiting = await other_db.scalar(
+                        text("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                    )
+                if waiting or second_report.done():
+                    break
+                await asyncio.sleep(0.05)
+            await async_session.execute(
+                update(models.SignTask)
+                .where(models.SignTask.id == sign_task_id)
+                .values(
+                    status=SignStatus.COMPLETED,
+                    error_message="First report",
+                )
+            )
+            await async_session.commit()
+        except BaseException:
+            # let the second report go on rather than wait for it forever
+            await async_session.rollback()
+            raise
+        finally:
+            await second_report
+
+        await self._assert_task_failed(
+            async_session, data, status=SignStatus.COMPLETED
+        )
+        error_message = await async_session.scalar(
+            select(models.SignTask.error_message).where(
+                models.SignTask.id == sign_task_id
+            )
+        )
+        assert error_message == "First report"
 
     async def test_failure_report_without_message_sets_error_message(
         self,

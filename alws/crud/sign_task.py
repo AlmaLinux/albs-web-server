@@ -694,10 +694,13 @@ async def complete_sign_task(
 
     logging.info("Start processing task %s", sign_task_id)
     async with open_async_session(key=get_async_db_key()) as db:
+        # The row lock, held until the report is processed, keeps two
+        # reports of the same task from both finding it in progress
         sign_tasks = await db.execute(
             select(models.SignTask)
             .where(models.SignTask.id == sign_task_id)
             .options(selectinload(models.SignTask.sign_key))
+            .with_for_update(of=models.SignTask)
         )
         sign_task = sign_tasks.scalars().first()
         if not sign_task:
