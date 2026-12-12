@@ -5,7 +5,11 @@ from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alws import models
-from alws.crud.products import add_repos_to_product, create_product
+from alws.crud.products import (
+    add_repos_to_product,
+    create_product,
+    get_repo_products,
+)
 from alws.errors import ProductError
 from alws.schemas.product_schema import ProductCreate
 from alws.utils.copr import create_product_repo, get_product_repo_name
@@ -233,3 +237,106 @@ async def test_legacy_repo_of_other_product_with_id_prefix_is_not_used(
 
     with pytest.raises(ProductError):
         await add_new_platform_repos(async_session)
+
+
+async def create_upload_product(
+    async_session: AsyncSession,
+    platform: models.Platform,
+    user_id: int,
+    username: str,
+) -> models.Product:
+    await add_user(async_session, user_id, username)
+    await async_session.commit()
+    product = await create_product(
+        async_session,
+        ProductCreate(
+            name=f"{username}-uploads",
+            owner_id=user_id,
+            title=f"{username}-uploads",
+            platforms=[platform_payload(platform)],
+            is_community=True,
+        ),
+    )
+    await async_session.commit()
+    return product
+
+
+async def test_repo_products_match_exact_repo_name(
+    async_session: AsyncSession,
+    base_platform: models.Platform,
+    create_file_repository,
+    pulp_repos: dict,
+):
+    product = await create_upload_product(
+        async_session, base_platform, 911, "carol"
+    )
+    # production repositories are named without their arch
+    product.repositories.append(
+        models.Repository(
+            name="uptest-8-appstream",
+            arch="x86_64",
+            url="http://pulp/content/uptest-8-appstream-x86_64/",
+            type="rpm",
+            pulp_href=get_repo_href(),
+            production=True,
+        )
+    )
+    async_session.add(product)
+    await async_session.commit()
+
+    async def product_ids(repository: str):
+        products = await get_repo_products(async_session, repository)
+        return [p.id for p in products]
+
+    assert await product_ids("uptest-8-appstream-x86_64") == [product.id]
+    for name in (
+        "UPTEST-8-appstream-x86_64",
+        "uptest_8-appstream-x86_64",
+        "%-appstream-x86_64",
+        "test-8-appstream-x86_64",
+        "uptest-8-appstream-X86_64",
+        "uptest-8-appstream-x86%",
+    ):
+        assert await product_ids(name) == [], name
+
+    # product repositories are named as in Pulp, arch included
+    dr_repo = next(
+        repo
+        for repo in product.repositories
+        if repo.name.endswith("-x86_64-dr")
+    )
+    assert await product_ids(dr_repo.name) == [product.id]
+    assert await product_ids(dr_repo.name.upper()) == []
+    assert await product_ids(dr_repo.name[1:]) == []
+
+
+async def test_repo_products_return_every_product_holding_repo(
+    async_session: AsyncSession,
+    base_platform: models.Platform,
+    create_file_repository,
+    pulp_repos: dict,
+):
+    first = await create_upload_product(
+        async_session, base_platform, 912, "dave"
+    )
+    second = await create_upload_product(
+        async_session, base_platform, 913, "erin"
+    )
+    shared = models.Repository(
+        name="sharedtest-8-baseos",
+        arch="x86_64",
+        url="http://pulp/content/sharedtest-8-baseos-x86_64/",
+        type="rpm",
+        pulp_href=get_repo_href(),
+        production=True,
+    )
+    first.repositories.append(shared)
+    second.repositories.append(shared)
+    async_session.add_all([first, second])
+    await async_session.commit()
+
+    products = await get_repo_products(
+        async_session, "sharedtest-8-baseos-x86_64"
+    )
+
+    assert sorted(p.id for p in products) == sorted([first.id, second.id])

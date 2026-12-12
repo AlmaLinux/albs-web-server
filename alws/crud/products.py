@@ -564,10 +564,21 @@ async def add_platform_to_product(
     session.add_all(new_repos)
 
 
-async def get_repo_product(
+async def get_repo_products(
     session: AsyncSession,
     repository: str,
-) -> Optional[Product]:
+) -> List[Product]:
+    """
+    Returns the products whose permissions apply to an upload to the
+    repository with the given name, the name of the Pulp repository the
+    upload changes.
+
+    The repository is matched by its exact name: build and product
+    repositories have the name of their Pulp repository, production
+    repositories the name without the arch, which is stored apart.
+    For a build repository the product of the build's team is
+    returned, otherwise every product holding the repository.
+    """
     product_relationships = (
         selectinload(Product.owner),
         selectinload(Product.roles).selectinload(UserRole.actions),
@@ -576,13 +587,11 @@ async def get_repo_product(
         .selectinload(UserRole.actions),
     )
     if repository.endswith("br"):
-        result = (
+        build = (
             (
                 await session.execute(
                     select(Build)
-                    .filter(
-                        Build.repos.any(Repository.name.ilike(f'%{repository}'))
-                    )
+                    .filter(Build.repos.any(Repository.name == repository))
                     .options(
                         joinedload(Build.team)
                         .joinedload(Team.products)
@@ -590,25 +599,26 @@ async def get_repo_product(
                     )
                 )
             )
+            .unique()
             .scalars()
             .first()
         )
-        if result:
-            result, *_ = result.team.products
-        return result
-    splitted_repo = repository.split('-')
-    repo_name = '-'.join(splitted_repo[:-1])
-    repo_arch = splitted_repo[-1]
-    query = (
-        select(Product)
-        .filter(
-            Product.repositories.any(
-                and_(
-                    Repository.name.ilike(f'%{repo_name}'),
-                    Repository.arch == repo_arch,
-                )
+        if not build or not build.team or not build.team.products:
+            return []
+        return [build.team.products[0]]
+    conditions = [Repository.name == repository]
+    if '-' in repository:
+        repo_name, repo_arch = repository.rsplit('-', 1)
+        conditions.append(
+            and_(
+                Repository.name == repo_name,
+                Repository.arch == repo_arch,
             )
         )
+    query = (
+        select(Product)
+        .filter(Product.repositories.any(or_(*conditions)))
+        .order_by(Product.id)
         .options(*product_relationships)
     )
-    return (await session.execute(query)).scalars().first()
+    return list((await session.execute(query)).scalars().all())

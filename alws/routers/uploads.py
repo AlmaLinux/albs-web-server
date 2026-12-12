@@ -40,13 +40,15 @@ async def upload_repometada(
         repository,
         can_change_shared_content=user.is_superuser,
     )
-    repo_product = await products_crud.get_repo_product(session, repository)
-    if not repo_product:
+    repo_products = await products_crud.get_repo_products(session, repository)
+    if not repo_products:
         return {"error": f"couldn't find a product or build repository {repository}"}
-    if not can_perform(repo_product, user, actions.ReleaseToProduct.name):
-        raise PermissionDenied(
-            f"User does not have permissions to upload repository metadata to the product {repo_product}."
-        )
+    # a repository held by several products is changed for all of them
+    for repo_product in repo_products:
+        if not can_perform(repo_product, user, actions.ReleaseToProduct.name):
+            raise PermissionDenied(
+                f"User does not have permissions to upload repository metadata to the product {repo_product}."
+            )
     if modules is None and comps is None:
         return {"error": "there is nothing to upload"}
     updated_metadata = await uploader.process_uploaded_files(modules, comps)

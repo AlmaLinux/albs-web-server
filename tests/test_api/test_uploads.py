@@ -1,8 +1,11 @@
+from types import SimpleNamespace
+
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from alws.errors import PermissionDenied
 from alws.models import BuildTask
 from alws.routers import uploads as uploads_router
 from alws.utils.modularity import IndexWrapper
@@ -116,3 +119,68 @@ class TestUploadsEndpoints(BaseAsyncTestCase):
                 db_module_value = str(getattr(rpm_module, attr))
                 if module_value != db_module_value:
                     assert False, f"{module_value=} not equal to {db_module_value=}"
+
+    async def test_build_repo_is_matched_by_exact_name(
+        self,
+        modules_yaml: bytes,
+        base_platform,
+        base_product,
+        modular_build,
+        start_modular_build,
+    ):
+        for repository in (
+            "lmaLinux-8-i686-1-br",
+            "almalinux-8-i686-1-br",
+            "AlmaLinux_8-i686-1-br",
+        ):
+            response = await self.make_request(
+                "post",
+                "/api/v1/uploads/upload_repometada/",
+                files={"modules": modules_yaml},
+                data={"repository": repository},
+            )
+            assert response.status_code == self.status_codes.HTTP_200_OK
+            assert "couldn't find" in response.json()["error"], repository
+
+
+@pytest.mark.anyio
+async def test_upload_needs_permission_on_every_product_of_repo(monkeypatch):
+    allowed = SimpleNamespace(name="allowed")
+    denied = SimpleNamespace(name="denied")
+    user = SimpleNamespace(id=1, is_superuser=False)
+    uploads = []
+
+    async def get_user(*args, **kwargs):
+        return user
+
+    async def get_repo_products(session, repository):
+        assert repository == "shared-x86_64"
+        return [allowed, denied]
+
+    class Uploader:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def process_uploaded_files(self, *args):
+            uploads.append(args)
+            return ["modules.yaml"]
+
+    monkeypatch.setattr(uploads_router.user_crud, "get_user", get_user)
+    monkeypatch.setattr(
+        uploads_router.products_crud, "get_repo_products", get_repo_products
+    )
+    monkeypatch.setattr(
+        uploads_router,
+        "can_perform",
+        lambda obj, *args: obj is allowed,
+    )
+    monkeypatch.setattr(uploads_router, "MetadataUploader", Uploader)
+
+    with pytest.raises(PermissionDenied):
+        await uploads_router.upload_repometada(
+            modules=object(),
+            repository="shared-x86_64",
+            session=None,
+            user=user,
+        )
+    assert not uploads
