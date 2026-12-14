@@ -1,6 +1,6 @@
 from typing import Annotated, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from fastapi.responses import PlainTextResponse
 from fastapi_sqla import AsyncSessionDependency
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +36,9 @@ public_router = APIRouter(
     prefix="/errata",
     tags=["errata"],
 )
+
+# A single advisory ID, e.g. ALSA-2024:1234 or ALSA-2026:A015
+ADVISORY_ID_PATTERN = r"^AL[BES]A-\d{4}:A?\d{1,8}$"
 
 
 @router.post(
@@ -171,7 +174,7 @@ async def list_errata_records(
     response_class=PlainTextResponse,
 )
 async def get_updateinfo_xml(
-    record_id: str,
+    record_id: Annotated[str, Path(pattern=ADVISORY_ID_PATTERN)],
     platform_id: Optional[int] = None,
     db: AsyncSession = Depends(AsyncSessionDependency(get_async_db_key())),
 ):
