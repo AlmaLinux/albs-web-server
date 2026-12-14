@@ -1,12 +1,13 @@
 import uuid
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from alws.crud import products as products_crud
 from alws.dramatiq.products import _perform_product_modification
-from alws.models import Build, Product
+from alws.models import Build, Product, ProductBuilds
 from alws.utils.pulp_client import PulpClient
 from tests.mock_classes import BaseAsyncTestCase
 
@@ -318,3 +319,57 @@ class TestProductBuildsProjection(BaseAsyncTestCase):
             assert build_id in [
                 build["id"] for build in listed["builds"]
             ], message
+
+    async def test_public_reads_return_newest_builds_only(
+        self,
+        user_product: Product,
+        async_session: AsyncSession,
+        monkeypatch,
+    ):
+        monkeypatch.setattr(products_crud, "PRODUCT_BUILDS_LIMIT", 2)
+        builds = [Build(mock_options={}) for _ in range(3)]
+        async_session.add_all(builds)
+        await async_session.flush()
+        await async_session.execute(
+            insert(ProductBuilds),
+            [
+                {"product_id": user_product.id, "build_id": build.id}
+                for build in builds
+            ],
+        )
+        await async_session.commit()
+        total = (
+            await async_session.execute(
+                select(func.count()).where(
+                    ProductBuilds.c.product_id == user_product.id
+                )
+            )
+        ).scalar()
+        newest = sorted((build.id for build in builds), reverse=True)[:2]
+
+        self.headers = {}
+        for endpoint in (
+            f"/api/v1/products/{user_product.id}/",
+            "/api/v1/products/?pageNumber=1",
+            "/api/v1/products/",
+        ):
+            response = await self.make_request("get", endpoint)
+            message = f"Cannot get {endpoint}:\n{response.text}"
+            assert (
+                response.status_code == self.status_codes.HTTP_200_OK
+            ), message
+            payload = response.json()
+            if "pageNumber" in endpoint:
+                payload = payload["products"]
+            elif isinstance(payload, dict):
+                payload = [payload]
+            listed = next(
+                product
+                for product in payload
+                if product["id"] == user_product.id
+            )
+            message = f"Wrong builds in {endpoint}: {listed['builds']}"
+            assert [
+                build["id"] for build in listed["builds"]
+            ] == newest, message
+            assert listed["builds_count"] == total
