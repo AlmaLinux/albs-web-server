@@ -22,6 +22,7 @@ from sqlalchemy.orm import (
     declarative_mixin,
     declared_attr,
     mapped_column,
+    query_expression,
     relationship,
     selectinload,
 )
@@ -1159,6 +1160,8 @@ class Product(PermissionsMixin, TeamMixin, Base):
         secondary=ProductBuilds,
         back_populates="products",
     )
+    # loaded only on request, see crud.products.get_products()
+    builds_count: Mapped[Optional[int]] = query_expression()
     sign_keys: Mapped[List["SignKey"]] = relationship(
         "SignKey",
         back_populates="product",
