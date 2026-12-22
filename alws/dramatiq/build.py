@@ -22,7 +22,7 @@ from alws.crud import build_node as build_node_crud
 from alws.crud import test
 from alws.crud.repository import remove_repos_from_pulp
 from alws.dependencies import get_async_db_key
-from alws.dramatiq import event_loop
+from alws.dramatiq._event_loop import event_loop
 from alws.errors import (
     ArtifactConversionError,
     ModuleUpdateError,
