@@ -27,7 +27,7 @@ from alws.config import settings
 from alws.constants import BuildTaskStatus
 from alws.crud.teams import create_team, create_team_roles, get_teams
 from alws.crud.user import get_user
-from alws.dramatiq import perform_product_modification
+from alws.dramatiq.products import perform_product_modification
 from alws.errors import DataNotFoundError, PermissionDenied, ProductError
 from alws.models import Build, Product, Repository, Team, UserRole
 from alws.perms import actions
