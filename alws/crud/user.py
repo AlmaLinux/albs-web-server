@@ -271,7 +271,7 @@ async def remove_user(user_id: int, db: AsyncSession):
         # ALBS-620: When removing a user with a considerable
         # amount of builds, this might take some time.
         # For this reason, we are queuing the user removal process
-        from alws.dramatiq import perform_user_removal
+        from alws.dramatiq.user import perform_user_removal
 
         perform_user_removal.send(user_id)
 
