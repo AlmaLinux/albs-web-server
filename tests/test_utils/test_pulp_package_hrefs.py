@@ -86,3 +86,11 @@ async def test_get_rpm_package_hrefs(rpm_packages, params, expected):
         hrefs = await get_rpm_package_hrefs(pulp_db, **params)
 
     assert sorted(hrefs) == hrefs_of(rpm_packages, *expected)
+
+
+async def test_get_rpm_package_hrefs_limit(rpm_packages):
+    async with open_async_session(key="pulp_async") as pulp_db:
+        hrefs = await get_rpm_package_hrefs(pulp_db, name="bash", limit=2)
+
+    assert len(hrefs) == 2
+    assert set(hrefs) <= set(hrefs_of(rpm_packages, *PACKAGES[:3]))
