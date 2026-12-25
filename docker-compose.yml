@@ -137,6 +137,9 @@ services:
     # is first imported; the dir is wiped on start so old totals don't leak in.
     environment:
       PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus-multiproc
+      # Proxies whose X-Forwarded-For uvicorn uses as the client address (the
+      # nginx container); the rate limits key on it.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
     ports:
       - "8088:8000"
     build:

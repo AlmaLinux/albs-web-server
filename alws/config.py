@@ -159,6 +159,11 @@ class Settings(BaseSettings):
     sign_task_timeout_minutes: int = 12 * 60
     gen_key_task_timeout_minutes: int = 2 * 60
 
+    # The fastapi-users password login (/api/v1/auth/login and logout).
+    # Nothing uses it: users log in with GitHub or AlmaLinux ID and
+    # services use issued JWTs, so it's off unless needed for development.
+    password_login_enabled: bool = False
+
     logging_level: Optional[str] = 'INFO'
 
     frontend_baseurl: Annotated[str, Field(validate_default=True)] = (
